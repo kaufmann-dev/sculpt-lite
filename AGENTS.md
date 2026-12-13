@@ -15,7 +15,14 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Run the ignored large-mesh probes documented in `README.md` individually and in release mode after performance-sensitive sculpt, mesh, or renderer changes. Do not run them concurrently; CPU and allocator contention makes their timings misleading.
+Run the ignored large-mesh performance probes individually in release mode after performance-sensitive sculpt, mesh, or renderer changes (do not run them concurrently; CPU and allocator contention distorts timings):
+
+```sh
+cargo test --release --bin sculpt-lite million_face_fixed_sculpt_sample -- --ignored --nocapture --test-threads=1
+cargo test --release --bin sculpt-lite million_face_mesh_build_pick_and_deform_refresh -- --ignored --nocapture --test-threads=1
+cargo test --release --bin sculpt-lite half_million_vertex_deformation_pack -- --ignored --nocapture --test-threads=1
+cargo test --release --bin sculpt-lite resolution_96_remesh_probe -- --ignored --nocapture --test-threads=1
+```
 
 ## Project structure
 

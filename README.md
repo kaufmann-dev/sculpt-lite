@@ -1,10 +1,15 @@
 # SculptLite
 
-SculptLite is a native desktop application for Windows, macOS, and Linux for importing, sculpting, remeshing, and exporting STL meshes. It provides responsive fixed-topology sculpting brushes with area-weighted surface frames, stabilized plane brushes, low-shrink and intentionally shrinking smoothing, configurable capped, accumulating, and Airbrush strokes, symmetry, undo and redo, an explicit whole-object voxel remesh, a wireframe overlay, and STL export.
+[Install](#install) · [Controls](#controls) · [Brushes](#brushes) · [Voxel remeshing](#voxel-remeshing) ·
+[Development](#development)
+
+A native desktop app for Windows, macOS, and Linux for importing, sculpting, voxel-remeshing, and exporting STL meshes.
+Everything runs locally with fixed-topology brushes, symmetry, masking, undo/redo, and a wireframe overlay.
 
 ## Install
 
-The installers are not signed with a paid certificate, so Windows and macOS warn about files downloaded with a browser. Downloading them with the commands below avoids that warning.
+The installers are not signed with a paid certificate, so Windows and macOS warn about files downloaded with a browser.
+Downloading them with the commands below avoids that warning.
 
 **Windows** (PowerShell):
 
@@ -40,28 +45,57 @@ If you used a browser and see the warning:
 - **Windows:** choose **More info**, then **Run anyway**.
 - **macOS:** open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
 
-## Start SculptLite
-
-Open SculptLite from your application launcher, drop an STL onto the window, or pass an STL file on the command line:
+Open SculptLite from your launcher, drop an STL onto the window, or pass a file on the command line:
 
 ```sh
-sculpt-lite
 sculpt-lite /path/to/model.stl
 ```
 
-## Viewport controls
+## Controls
 
-Choose **Orbit** or **Fly** beside the Frame button, or press `V` to toggle modes. In Orbit, right-drag pans, middle-drag orbits, and the wheel zooms. Fly defaults to **Level** movement, where `W`/`S` and `A`/`D` stay horizontal regardless of look pitch; choose **Free flight** beside the Fly button to make `W`/`S` follow the look direction instead. In either Fly style, hold RMB to capture the pointer, look with the mouse, move down with Shift, move up with Space, hold Ctrl for a temporary 4× speed boost, and use the wheel to adjust the base flight speed. Release RMB or press Escape to release the pointer. Press `F` to frame the mesh and return to Orbit.
+| Mode  | How to move                                                                                                                                                     |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Orbit | Middle-drag to orbit, right-drag to pan, wheel to zoom                                                                                                          |
+| Fly   | Hold right-drag to capture pointer and look, `W/A/S/D` to move, Space/Shift for up/down, `Ctrl` for 4× boost, wheel for speed, release RMB or Escape to release |
 
-With the pointer released, a left click applies one dab and left-drag sculpts from either viewpoint. Choose **Capped** to apply only newly increased brush influence until the button is released, **Accumulate** to build up with every distance-spaced dab while moving, or **Airbrush** to add the same spatial buildup plus timed dabs while held still. Press `A` to cycle these choices. The choice is remembered separately for each sculpt tool and captured when a stroke begins. Grab remains movement-driven: it anchors the affected region on press and keeps moving that region even when the pointer leaves the surface. The usual Shift-to-Smooth and Ctrl-to-Invert modifiers work throughout a stroke.
+Fly defaults to **Level** movement (`W/S` and `A/D` stay horizontal); switch to **Free flight** beside the Fly button to follow view pitch.
 
-Draw, Crease, and Pinch derive their working direction from the brush footprint instead of a single triangle. Clay and Flatten additionally stabilize their surface plane over the stroke. Smooth uses a two-pass correction that loses substantially less volume than basic Laplacian smoothing, while Shrink intentionally uses a one-pass Laplacian step to smooth and reduce volume without changing polygon count. Geometry dabs are reduced to a safe partial step when the requested displacement would collapse or reverse a face. When a brush is too small for the local triangle spacing, the status bar warns that the result is undersampled; increase the radius or voxel-remesh a closed mesh at finer resolution for more detail.
+| Action                     | Keys                                             |
+| -------------------------- | ------------------------------------------------ |
+| Open, export STL           | `Ctrl/Cmd+O`, `Ctrl/Cmd+Shift+S`                 |
+| Undo, redo                 | `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` or `Ctrl/Cmd+Y` |
+| Frame mesh, Orbit/Fly mode | `F`, `V`                                         |
+| Wireframe overlay          | `W`                                              |
+| Sculpt, smooth, invert     | Left-click/drag, hold `Shift`, hold `Ctrl`       |
+| Radius, strength, hardness | `[` / `]`, `-` / `=`, `,` / `.`                  |
+| Cycle stroke mode, invert  | `A`, `I`                                         |
+| Symmetry (X, Y, Z, off)    | `X`, `Y`, `Z`, `\`                               |
+| Invert mask, clear mask    | `Ctrl/Cmd+I`, `Ctrl/Cmd+Backspace`               |
+
+## Brushes
+
+| Key | Brush   | Behavior                                                |
+| --- | ------- | ------------------------------------------------------- |
+| `1` | Draw    | Raise or recess along the brush footprint normal        |
+| `2` | Clay    | Build onto a stabilized surface plane                   |
+| `3` | Crease  | Carve and pinch sharp grooves                           |
+| `4` | Inflate | Expand or deflate along local surface normals           |
+| `5` | Smooth  | Low-shrink two-pass surface smoothing                   |
+| `6` | Pinch   | Pull nearby vertices toward the stroke center           |
+| `7` | Flatten | Level geometry toward a stabilized surface plane        |
+| `8` | Grab    | Drag an anchored region continuously with the cursor    |
+| `9` | Mask    | Paint protected regions excluded from sculpting         |
+| `0` | Shrink  | Single-pass smoothing that intentionally reduces volume |
+
+Press `A` to cycle stroke buildup per tool: **Capped** (apply up to brush peak per stroke), **Accumulate** (build with each distance-spaced dab), or **Airbrush** (add timed buildup while held still).
 
 ## Voxel remeshing
 
-Open **Mesh** in the tool panel to replace the complete object with a uniform voxel-derived surface. Resolution is measured across the longest object axis, ranges from 32 to 192 cells, and defaults to 96; the panel shows the resulting world-space voxel size. Features smaller than a voxel can disappear, and nearby components can merge.
+Open **Mesh** in the tool panel to replace the object with a uniform voxel-derived surface when local triangles become too coarse for fine detail.
 
-Voxel remeshing requires a closed two-manifold source. Open or non-manifold STL files remain importable, sculptable, and exportable, but the panel explains why remeshing is unavailable. The operation runs on the mesh worker while the original remains intact. A validated manifold replacement and its GPU upload are installed together; failures leave the original mesh unchanged. Masks are reprojected from the nearest source triangles, the camera is preserved, and the status bar reports elapsed time plus old and new face counts. Replacement undo and redo are also prepared on the worker. If the required whole-mesh snapshot exceeds the 512 MiB history budget, remeshing still completes and incompatible history is cleared.
+- Requires a closed two-manifold mesh (open or non-manifold STLs can still be sculpted and exported).
+- Resolution spans `32` to `192` cells across the longest axis (default `96`), showing the resulting voxel size.
+- Existing masks are reprojected onto the remeshed surface and the camera position is preserved.
 
 ## Development
 
@@ -72,15 +106,6 @@ cargo run -- /path/to/model.stl
 cargo test
 ```
 
-Large-mesh performance probes are ignored by the normal test suite. Run them individually in release mode so parallel tests do not distort their timings:
-
-```sh
-cargo test --release --bin sculpt-lite million_face_fixed_sculpt_sample -- --ignored --nocapture --test-threads=1
-cargo test --release --bin sculpt-lite million_face_mesh_build_pick_and_deform_refresh -- --ignored --nocapture --test-threads=1
-cargo test --release --bin sculpt-lite half_million_vertex_deformation_pack -- --ignored --nocapture --test-threads=1
-cargo test --release --bin sculpt-lite resolution_96_remesh_probe -- --ignored --nocapture --test-threads=1
-```
-
-To release, set the version in `Cargo.toml`, commit on `master`, and push a matching tag such as `v0.2.0`. The CI workflow then builds and publishes all installers.
+Checks, large-mesh performance probes, architecture, and releases are in [AGENTS.md](AGENTS.md).
 
 [appimage]: https://github.com/kaufmann-dev/sculpt-lite/releases/latest/download/sculpt-lite-linux-x86_64.AppImage
