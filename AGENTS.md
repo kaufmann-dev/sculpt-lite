@@ -1,27 +1,32 @@
 # Repository Instructions
 
+## Platform and toolchain
+
+SculptLite targets Windows (x64), macOS (Apple Silicon and Intel, macOS 11+), and Linux (Wayland and X11) through `eframe`/`wgpu` (Vulkan/GLES on Linux, DirectX 12/Vulkan on Windows, Metal on macOS). Use Rust 1.96.0 from `rust-toolchain.toml`, keep `Cargo.lock` committed, and use `--locked` for reproducible commands. The crate forbids unsafe Rust.
+
 ## Build and verification
 
-Use Rust 1.96.0 from `rust-toolchain.toml`. Run the smallest relevant check after each change, then install the local application:
+Run the smallest relevant check after each change, then the CI-equivalent checks before finishing:
 
 ```sh
 cargo fmt --check
-cargo check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
-
-For a release GUI smoke check, build `target/release/sculpt-lite` and run `packaging/linux/smoke-x11.sh target/release/sculpt-lite`.
 
 Run the ignored large-mesh probes documented in `README.md` individually and in release mode after performance-sensitive sculpt, mesh, or renderer changes. Do not run them concurrently; CPU and allocator contention makes their timings misleading.
 
 ## Project structure
 
-- `src/app.rs` owns the egui UI, input handling, exact cached document bounds, per-frame render batching, background mesh jobs, and document lifecycle.
+- `src/app.rs` owns the egui UI, input handling, async native file dialogs (`rfd::AsyncFileDialog` created on the UI thread), exact cached document bounds, per-frame render batching, background mesh jobs, and document lifecycle.
 - `src/mesh.rs` owns validated mesh data, adjacency, normals, and spatial queries; `src/voxel_remesh.rs` builds explicit whole-object manifold replacements; `src/sculpt.rs` applies and validates fixed-topology brush operations; `src/stroke.rs` retains captured input state while scheduling distance- and time-based brush dabs.
 - `src/renderer.rs` and `src/shader.wgsl` own the wgpu viewport; keep CPU/GPU updates revisioned and local, preserve growth headroom within device limits, and avoid blocking the UI thread.
-- `src/history.rs`, `src/camera.rs`, and `src/stl.rs` respectively own local and whole-mesh undo/redo, orbit-camera math, and STL I/O.
+- `src/history.rs`, `src/camera.rs`, and `src/stl.rs` respectively own local and whole-mesh undo/redo, orbit-camera math, and cross-platform atomic STL I/O.
+- `build.rs` embeds `assets/sculpt-lite.ico` and Windows version resources via `winresource`.
 
-## Packaging
+## Packaging and releases
 
-Build `target/release/sculpt-lite` before running the RPM or AppImage scripts. Keep the version in `Cargo.toml` synchronized with `packaging/rpm/sculpt-lite.spec` and the AppStream metainfo (CI enforces this and requires release tags to match), and keep the application ID `app.sculptlite.editor` consistent across native-window and packaging metadata.
+Installers are built in `.github/workflows/ci.yml` via `cargo-packager` (Windows NSIS `.exe`, macOS universal `.dmg`, Linux `.deb` and `.AppImage`) and `cargo-generate-rpm` (Fedora/RHEL `.rpm`) from metadata in `Cargo.toml`. Keep the application ID `sculpt-lite` consistent across `src/main.rs` and `packaging/sculpt-lite.desktop`. Regenerate `packaging/third-party-licenses.txt` with `cargo about generate -c packaging/about.toml packaging/about.hbs -o packaging/third-party-licenses.txt` whenever dependencies change.
+
+To release, update `version` in `Cargo.toml`, commit on `master`, and push a matching `v<version>` tag only when the user asks to release.

@@ -1,15 +1,13 @@
 [Desktop Entry]
 Type=Application
-Version=1.0
 Name=SculptLite
 GenericName=STL Sculpting Tool
 Comment=Sculpt and export STL meshes
 Exec=sculpt-lite %f
-TryExec=sculpt-lite
-Icon=app.sculptlite.editor
-Terminal=false
+Icon=sculpt-lite
 Categories=Graphics;3DGraphics;
 Keywords=sculpt;mesh;STL;3D;model;
 MimeType=model/stl;
+Terminal=false
 StartupNotify=true
-StartupWMClass=app.sculptlite.editor
+StartupWMClass=sculpt-lite

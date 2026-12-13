@@ -1,0 +1,14 @@
+SculptLite includes the following open source software. Regenerate this file with:
+cargo about generate -c packaging/about.toml packaging/about.hbs -o packaging/third-party-licenses.txt
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

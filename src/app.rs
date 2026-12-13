@@ -248,20 +248,24 @@ const SHORTCUT_BINDINGS: [ShortcutBinding; 32] = [
     // Put shortcuts with required Shift modifiers before their less-specific
     // variants because egui permits extra Shift for logical key matching.
     shortcut(
-        Modifiers::CTRL.plus(Modifiers::SHIFT),
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::S,
         ShortcutAction::Export,
     ),
     shortcut(
-        Modifiers::CTRL.plus(Modifiers::SHIFT),
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::Z,
         ShortcutAction::Redo,
     ),
-    shortcut(Modifiers::CTRL, Key::O, ShortcutAction::Open),
-    shortcut(Modifiers::CTRL, Key::Z, ShortcutAction::Undo),
-    shortcut(Modifiers::CTRL, Key::Y, ShortcutAction::Redo),
-    shortcut(Modifiers::CTRL, Key::Backspace, ShortcutAction::ClearMask),
-    shortcut(Modifiers::CTRL, Key::I, ShortcutAction::InvertMask),
+    shortcut(Modifiers::COMMAND, Key::O, ShortcutAction::Open),
+    shortcut(Modifiers::COMMAND, Key::Z, ShortcutAction::Undo),
+    shortcut(Modifiers::COMMAND, Key::Y, ShortcutAction::Redo),
+    shortcut(
+        Modifiers::COMMAND,
+        Key::Backspace,
+        ShortcutAction::ClearMask,
+    ),
+    shortcut(Modifiers::COMMAND, Key::I, ShortcutAction::InvertMask),
     shortcut(Modifiers::NONE, Key::F, ShortcutAction::Frame),
     shortcut(Modifiers::NONE, Key::V, ShortcutAction::ToggleCameraMode),
     shortcut(Modifiers::NONE, Key::W, ShortcutAction::ToggleWireframe),
@@ -1901,12 +1905,13 @@ impl SculptLiteApp {
                 |name| format!("{name}-sculpted.stl"),
             );
         self.release_fly(context);
+        let dialog = rfd::AsyncFileDialog::new()
+            .add_filter("STL mesh", &["stl"])
+            .set_title("Export STL As")
+            .set_file_name(suggested_name)
+            .save_file();
         let receiver = match spawn_file_dialog(context.clone(), move || {
-            rfd::FileDialog::new()
-                .add_filter("STL mesh", &["stl"])
-                .set_title("Export STL As")
-                .set_file_name(suggested_name)
-                .save_file()
+            pollster::block_on(dialog).map(|file| file.path().to_path_buf())
         }) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -1966,11 +1971,12 @@ impl SculptLiteApp {
             return false;
         }
         self.release_fly(context);
-        let receiver = match spawn_file_dialog(context.clone(), || {
-            rfd::FileDialog::new()
-                .add_filter("STL mesh", &["stl"])
-                .set_title("Import STL")
-                .pick_file()
+        let dialog = rfd::AsyncFileDialog::new()
+            .add_filter("STL mesh", &["stl"])
+            .set_title("Import STL")
+            .pick_file();
+        let receiver = match spawn_file_dialog(context.clone(), move || {
+            pollster::block_on(dialog).map(|file| file.path().to_path_buf())
         }) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -4355,8 +4361,8 @@ mod tests {
             );
         }
 
-        let shifted_redo = KeyboardShortcut::new(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Z);
-        let undo = KeyboardShortcut::new(Modifiers::CTRL, Key::Z);
+        let shifted_redo = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+        let undo = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
         let shifted_redo_index = SHORTCUT_BINDINGS
             .iter()
             .position(|binding| binding.shortcut == shifted_redo)
@@ -4373,7 +4379,7 @@ mod tests {
         );
         assert_eq!(
             shortcuts_for(ShortcutAction::InvertMask).collect::<Vec<_>>(),
-            [KeyboardShortcut::new(Modifiers::CTRL, Key::I)]
+            [KeyboardShortcut::new(Modifiers::COMMAND, Key::I)]
         );
         assert_eq!(
             shortcuts_for(ShortcutAction::ToggleCameraMode).collect::<Vec<_>>(),

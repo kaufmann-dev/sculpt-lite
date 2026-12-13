@@ -155,7 +155,9 @@ pub fn save_stl_atomic(path: &Path, mesh: &Mesh) -> Result<(), StlError> {
         stl_io::write_stl(&mut writer, triangles)?;
         let file = writer.into_inner().map_err(|error| error.into_error())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temporary_path, path)?;
+        #[cfg(unix)]
         if let Ok(directory) = File::open(parent) {
             directory.sync_all()?;
         }

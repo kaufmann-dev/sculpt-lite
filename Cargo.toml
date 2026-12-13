@@ -1,23 +1,39 @@
 [package]
 name = "sculpt-lite"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.96"
+license = "MIT OR Apache-2.0"
 description = "Native focused STL mesh sculpting tool"
 repository = "https://github.com/kaufmann-dev/sculpt-lite"
+authors = ["David Kaufmann"]
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
-eframe = { version = "0.35", default-features = false, features = ["accesskit", "default_fonts", "wayland", "wgpu", "x11"] }
-egui-wgpu = { version = "0.35", features = ["winit"] }
+eframe = { version = "0.35", default-features = false, features = ["accesskit", "default_fonts", "wayland", "x11", "wgpu_no_default_features"] }
+egui-wgpu = { version = "0.35", default-features = false, features = ["winit"] }
 env_logger = "0.11"
 glam = { version = "0.33", features = ["bytemuck"] }
 hashbrown = "0.16"
 manifold-rust = { version = "=0.9.0", features = ["parallel"] }
-rfd = "0.17"
+pollster = "0.4"
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
 smallvec = "1.15"
 stl_io = "0.11"
 thiserror = "2"
+wgpu = { version = "29", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "29", default-features = false, features = ["vulkan", "gles"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "29", default-features = false, features = ["dx12", "vulkan"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "29", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -25,6 +41,60 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = true
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# Windows, macOS, Debian and AppImage packages: `cargo packager --release`
+[package.metadata.packager]
+product-name = "SculptLite"
+identifier = "dev.kaufmann.sculpt-lite"
+publisher = "David Kaufmann"
+category = "Graphics"
+copyright = "David Kaufmann"
+icons = ["assets/sculpt-lite.png", "assets/sculpt-lite.ico", "assets/sculpt-lite.icns"]
+out-dir = "dist"
+resources = [
+    { src = "packaging/third-party-licenses.txt", target = "third-party-licenses.txt" },
+]
+
+[package.metadata.packager.macos]
+# "-" signs without a certificate, which Apple Silicon requires at least.
+signing-identity = "-"
+minimum-system-version = "11.0"
+
+[package.metadata.packager.deb]
+package-name = "sculpt-lite"
+section = "graphics"
+desktop-template = "packaging/sculpt-lite.desktop"
+# The window libraries are loaded at run time, so they are not found automatically.
+depends = [
+    "libc6", "libgcc-s1", "libegl1", "libvulkan1", "libwayland-client0", "libx11-6", "libx11-xcb1",
+    "libxcursor1", "libxi6", "libxkbcommon0", "libxkbcommon-x11-0", "libxrandr2",
+]
+
+[package.metadata.packager.appimage]
+libs = ["libxkbcommon-x11.so.0", "libxkbcommon.so.0"]
+
+# Fedora and RHEL package: `cargo generate-rpm`
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/sculpt-lite", dest = "/usr/bin/sculpt-lite", mode = "755" },
+    { source = "packaging/sculpt-lite.desktop", dest = "/usr/share/applications/sculpt-lite.desktop", mode = "644" },
+    { source = "assets/sculpt-lite.png", dest = "/usr/share/icons/hicolor/512x512/apps/sculpt-lite.png", mode = "644" },
+    { source = "packaging/third-party-licenses.txt", dest = "/usr/share/doc/sculpt-lite/third-party-licenses.txt", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+libwayland-client = "*"
+libX11 = "*"
+libX11-xcb = "*"
+libXcursor = "*"
+libXi = "*"
+libXrandr = "*"
+libxkbcommon = "*"
+libxkbcommon-x11 = "*"
+libglvnd-egl = "*"
+libglvnd-gles = "*"
+vulkan-loader = "*"

@@ -1,73 +1,48 @@
 # SculptLite
 
-SculptLite is a native Linux desktop application for importing, sculpting, remeshing, and exporting STL meshes. It provides responsive fixed-topology sculpting brushes with area-weighted surface frames, stabilized plane brushes, low-shrink and intentionally shrinking smoothing, configurable capped, accumulating, and Airbrush strokes, symmetry, undo and redo, an explicit whole-object voxel remesh, a wireframe overlay, and STL export.
+SculptLite is a native desktop application for Windows, macOS, and Linux for importing, sculpting, remeshing, and exporting STL meshes. It provides responsive fixed-topology sculpting brushes with area-weighted surface frames, stabilized plane brushes, low-shrink and intentionally shrinking smoothing, configurable capped, accumulating, and Airbrush strokes, symmetry, undo and redo, an explicit whole-object voxel remesh, a wireframe overlay, and STL export.
 
-## Install a release
+## Install
 
-On Fedora x86_64, install or update to the latest release with dnf. The package adds the `sculpt-lite` command, application launcher, icon, and desktop metadata:
+The installers are not signed with a paid certificate, so Windows and macOS warn about files downloaded with a browser. Downloading them with the commands below avoids that warning.
 
-```sh
-sudo dnf install https://github.com/kaufmann-dev/sculpt-lite/releases/latest/download/sculpt-lite.x86_64.rpm
+**Windows** (PowerShell):
+
+```powershell
+curl.exe -fLO https://github.com/kaufmann-dev/sculpt-lite/releases/latest/download/sculpt-lite-windows-x64-setup.exe
+.\sculpt-lite-windows-x64-setup.exe
 ```
 
-Run the same command again to update after a new release. To uninstall, run `sudo dnf remove sculpt-lite`.
-
-On other x86_64 Linux distributions, download and run the AppImage:
+**macOS** 11 or newer, Apple Silicon and Intel (then drag SculptLite into Applications):
 
 ```sh
-curl -fLO https://github.com/kaufmann-dev/sculpt-lite/releases/latest/download/sculpt-lite-x86_64.AppImage
-chmod +x sculpt-lite-x86_64.AppImage
-./sculpt-lite-x86_64.AppImage
+curl -fLO https://github.com/kaufmann-dev/sculpt-lite/releases/latest/download/sculpt-lite-macos-universal.dmg
+open sculpt-lite-macos-universal.dmg
 ```
 
-To uninstall the AppImage, delete the file.
-
-## Install from source
-
-The installer builds SculptLite from source and places it below `~/.local`, so it does not need `sudo`. When `~/.local/bin` comes before `/usr/bin` in `PATH`, this user copy takes precedence over the RPM package.
-
-On Fedora, install the build and desktop-integration prerequisites once, then set up Rust and open a new terminal:
+**Fedora:**
 
 ```sh
-sudo dnf install \
-  dbus-devel desktop-file-utils gcc gcc-c++ git-core \
-  gtk-update-icon-cache libX11-devel libXcursor-devel libXi-devel \
-  libXrandr-devel libxkbcommon-devel make mesa-libGL-devel \
-  pkgconf-pkg-config rustup vulkan-loader-devel \
-  wayland-devel
-rustup-init -y --profile minimal --default-toolchain 1.96.0
+sudo dnf install https://github.com/kaufmann-dev/sculpt-lite/releases/latest/download/sculpt-lite-linux-x86_64.rpm
 ```
 
-Clone the project, then install or replace the current user copy:
+**Debian and Ubuntu:**
 
 ```sh
-git clone https://github.com/kaufmann-dev/sculpt-lite.git
-cd sculpt-lite
-./install
+curl -fLO https://github.com/kaufmann-dev/sculpt-lite/releases/latest/download/sculpt-lite-linux-amd64.deb
+sudo apt install ./sculpt-lite-linux-amd64.deb
 ```
 
-The installer builds and installs the executable, application launcher, icon, and AppStream metadata. For a later update, pull the desired source revision and run `./install` again; existing files are replaced. Confirm that the user copy wins:
+**Other Linux:** download [`sculpt-lite-linux-x86_64.AppImage`][appimage], run `chmod +x` on it, and start it.
 
-```sh
-command -v sculpt-lite
-# Expected: /home/your-user/.local/bin/sculpt-lite
-```
+If you used a browser and see the warning:
 
-If the installer warns that `~/.local/bin` is not first in `PATH`, add it to your shell profile and open a new terminal:
-
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-To remove the executable, launcher, icon, and metadata, run:
-
-```sh
-./install --uninstall
-```
+- **Windows:** choose **More info**, then **Run anyway**.
+- **macOS:** open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
 
 ## Start SculptLite
 
-Open SculptLite from the application launcher, start with an empty window, or open an STL mesh directly:
+Open SculptLite from your application launcher, drop an STL onto the window, or pass an STL file on the command line:
 
 ```sh
 sculpt-lite
@@ -88,30 +63,13 @@ Open **Mesh** in the tool panel to replace the complete object with a uniform vo
 
 Voxel remeshing requires a closed two-manifold source. Open or non-manifold STL files remain importable, sculptable, and exportable, but the panel explains why remeshing is unavailable. The operation runs on the mesh worker while the original remains intact. A validated manifold replacement and its GPU upload are installed together; failures leave the original mesh unchanged. Masks are reprojected from the nearest source triangles, the camera is preserved, and the status bar reports elapsed time plus old and new face counts. Replacement undo and redo are also prepared on the worker. If the required whole-mesh snapshot exceeds the 512 MiB history budget, remeshing still completes and incompatible history is cleared.
 
-## Run from source
+## Development
 
-Rust 1.96.0 is selected by `rust-toolchain.toml`. From a checkout, open an STL directly or start with an empty window:
+SculptLite is written entirely in Rust. [rustup](https://rustup.rs) installs Rust 1.96.0 from `rust-toolchain.toml` automatically.
 
 ```sh
 cargo run -- /path/to/model.stl
-# or
-cargo run
-```
-
-## Verify a change
-
-```sh
-cargo fmt --check
-cargo check
-cargo clippy --all-targets -- -D warnings
 cargo test
-```
-
-For a release-binary window smoke check, run:
-
-```sh
-cargo build --release
-packaging/linux/smoke-x11.sh target/release/sculpt-lite
 ```
 
 Large-mesh performance probes are ignored by the normal test suite. Run them individually in release mode so parallel tests do not distort their timings:
@@ -123,17 +81,6 @@ cargo test --release --bin sculpt-lite half_million_vertex_deformation_pack -- -
 cargo test --release --bin sculpt-lite resolution_96_remesh_probe -- --ignored --nocapture --test-threads=1
 ```
 
-## Packages
+To release, set the version in `Cargo.toml`, commit on `master`, and push a matching tag such as `v0.2.0`. The CI workflow then builds and publishes all installers.
 
-The Fedora RPM and AppImage scripts consume `target/release/sculpt-lite`. Build the release binary before invoking `packaging/rpm/build-rpm.sh` or `packaging/appimage/build-appimage.sh`.
-
-## Publish a release
-
-Set the new version in `Cargo.toml`, `packaging/rpm/sculpt-lite.spec` (including a `%changelog` entry), and the first `<release>` in `packaging/linux/app.sculptlite.editor.metainfo.xml`. After the commit is on `master`, tag and push it:
-
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-The Linux workflow verifies that the tag matches all three versions, builds the RPM and AppImage, and publishes them to a GitHub release with the stable asset names used above.
+[appimage]: https://github.com/kaufmann-dev/sculpt-lite/releases/latest/download/sculpt-lite-linux-x86_64.AppImage
