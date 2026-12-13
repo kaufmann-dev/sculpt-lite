@@ -4335,18 +4335,20 @@ mod tests {
     #[test]
     fn inline_shortcut_labels_put_the_key_after_the_label_in_parentheses() {
         let context = egui::Context::default();
-        assert_eq!(
-            shortcut_label(
-                &context,
-                "Draw",
-                &[ShortcutAction::SelectTool(SculptTool::Draw)]
-            ),
-            "Draw (1)"
-        );
-        assert_eq!(
-            shortcut_label(&context, "Off", &[ShortcutAction::SetSymmetry(None)]),
-            "Off (Backslash)"
-        );
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(
+                shortcut_label(
+                    ui.ctx(),
+                    "Draw",
+                    &[ShortcutAction::SelectTool(SculptTool::Draw)]
+                ),
+                "Draw (1)"
+            );
+            assert_eq!(
+                shortcut_label(ui.ctx(), "Off", &[ShortcutAction::SetSymmetry(None)]),
+                "Off (Backslash)"
+            );
+        });
     }
 
     #[test]
