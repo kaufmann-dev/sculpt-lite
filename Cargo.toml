@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
-description = "Native focused STL mesh sculpting tool"
+description = "Sculpt and export STL meshes"
 repository = "https://github.com/kaufmann-dev/sculpt-lite"
 authors = ["David Kaufmann"]
 

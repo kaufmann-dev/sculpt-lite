@@ -1,7 +1,7 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use eframe::egui::{Pos2, Rect, Vec2};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 const MIN_PITCH_MARGIN: f32 = 0.01;
 const ORBIT_RADIANS_PER_POINT: f32 = 0.008;
@@ -98,6 +98,16 @@ pub(crate) enum CameraMode {
     Fly,
 }
 
+/// How dragging turns the Orbit camera.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum RotationMode {
+    /// Turntable: world Z stays up and the poles stop the camera.
+    #[default]
+    Upright,
+    /// Trackball: turns around the screen axes without limits and allows rolling.
+    Free,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum FlyMovementMode {
     #[default]
@@ -113,13 +123,12 @@ pub(crate) struct FlyMovement {
     pub boost: bool,
 }
 
-/// Positive Z is up. `yaw == 0` places the eye on the positive X axis and the
-/// orbit camera always looks at `target`.
+/// The orbit camera always looks at `target`.
 #[derive(Clone, Debug)]
 struct OrbitCamera {
     target: Vec3,
-    yaw: f32,
-    pitch: f32,
+    /// Turns screen right, screen up and the direction towards the eye (X, Y, Z) into world space.
+    orientation: Quat,
     distance: f32,
 }
 
@@ -127,34 +136,62 @@ impl Default for OrbitCamera {
     fn default() -> Self {
         Self {
             target: Vec3::ZERO,
-            yaw: 0.45,
-            pitch: 0.2,
+            orientation: Self::upright(0.45, 0.2),
             distance: 3.0,
         }
     }
 }
 
 impl OrbitCamera {
+    /// The orientation with world Z up. `yaw == 0` places the eye on the positive X axis.
+    fn upright(yaw: f32, pitch: f32) -> Quat {
+        let facing_x = Quat::from_mat3(&Mat3::from_cols(Vec3::Y, Vec3::Z, Vec3::X));
+        (Quat::from_rotation_z(yaw) * facing_x * Quat::from_rotation_x(-pitch)).normalize()
+    }
+
     fn eye(&self) -> Vec3 {
-        let cos_pitch = self.pitch.cos();
-        let offset = Vec3::new(
-            self.yaw.cos() * cos_pitch,
-            self.yaw.sin() * cos_pitch,
-            self.pitch.sin(),
-        );
-        self.target + offset * self.distance
+        self.target - self.forward() * self.distance
     }
 
     fn forward(&self) -> Vec3 {
-        (self.target - self.eye()).normalize_or_zero()
+        self.orientation * Vec3::NEG_Z
     }
 
     fn right(&self) -> Vec3 {
-        self.forward().cross(Vec3::Z).normalize_or_zero()
+        self.orientation * Vec3::X
     }
 
     fn up(&self) -> Vec3 {
-        self.right().cross(self.forward()).normalize_or_zero()
+        self.orientation * Vec3::Y
+    }
+
+    fn yaw(&self) -> f32 {
+        let right = self.right();
+        let backward = -self.forward();
+        if backward.x.hypot(backward.y) > 1.0e-6 {
+            backward.y.atan2(backward.x).rem_euclid(TAU)
+        } else {
+            (-right.x).atan2(right.y).rem_euclid(TAU)
+        }
+    }
+
+    fn pitch(&self) -> f32 {
+        let backward = -self.forward();
+        backward.z.atan2(backward.x.hypot(backward.y))
+    }
+
+    /// Turns by yaw and pitch with world Z up, stopping short of the poles.
+    fn turn_upright(&mut self, yaw: f32, pitch: f32) {
+        self.orientation = Self::upright(
+            self.yaw() + yaw,
+            (self.pitch() + pitch)
+                .clamp(-FRAC_PI_2 + MIN_PITCH_MARGIN, FRAC_PI_2 - MIN_PITCH_MARGIN),
+        );
+    }
+
+    /// Turns around the screen axes, given as a rotation vector.
+    fn turn_free(&mut self, rotation: Vec3) {
+        self.orientation = (self.orientation * Quat::from_scaled_axis(rotation)).normalize();
     }
 }
 
@@ -226,6 +263,7 @@ pub struct Camera {
     orbit: OrbitCamera,
     fly: FlyCamera,
     fly_entered: bool,
+    rotation_mode: RotationMode,
     fly_movement_mode: FlyMovementMode,
     fov_y_radians: f32,
     bounds_minimum: Vec3,
@@ -242,6 +280,7 @@ impl Default for Camera {
             orbit,
             fly,
             fly_entered: false,
+            rotation_mode: RotationMode::default(),
             fly_movement_mode: FlyMovementMode::default(),
             fov_y_radians: 45.0_f32.to_radians(),
             bounds_minimum: Vec3::splat(-1.0 / 3.0_f32.sqrt()),
@@ -263,6 +302,19 @@ impl Camera {
             self.fly_entered = true;
         }
         self.mode = mode;
+    }
+
+    #[must_use]
+    pub(crate) fn rotation_mode(&self) -> RotationMode {
+        self.rotation_mode
+    }
+
+    /// Selects how Orbit turns. Upright keeps the viewing direction and removes any roll.
+    pub(crate) fn set_rotation_mode(&mut self, mode: RotationMode) {
+        self.rotation_mode = mode;
+        if mode == RotationMode::Upright {
+            self.orbit.turn_upright(0.0, 0.0);
+        }
     }
 
     #[must_use]
@@ -300,10 +352,20 @@ impl Camera {
         if !delta_points.is_finite() {
             return;
         }
-        self.orbit.yaw =
-            (self.orbit.yaw - delta_points.x * ORBIT_RADIANS_PER_POINT).rem_euclid(TAU);
-        self.orbit.pitch = (self.orbit.pitch + delta_points.y * ORBIT_RADIANS_PER_POINT)
-            .clamp(-FRAC_PI_2 + MIN_PITCH_MARGIN, FRAC_PI_2 - MIN_PITCH_MARGIN);
+        let delta = delta_points * ORBIT_RADIANS_PER_POINT;
+        match self.rotation_mode {
+            RotationMode::Upright => self.orbit.turn_upright(-delta.x, delta.y),
+            RotationMode::Free => self.orbit.turn_free(Vec3::new(-delta.y, -delta.x, 0.0)),
+        }
+    }
+
+    /// Rolls Orbit around the viewing direction; dragging right turns the object clockwise.
+    /// Upright rotation has no roll.
+    pub fn roll(&mut self, delta_points: Vec2) {
+        if self.rotation_mode == RotationMode::Free && delta_points.x.is_finite() {
+            self.orbit
+                .turn_free(Vec3::Z * delta_points.x * ORBIT_RADIANS_PER_POINT);
+        }
     }
 
     /// Pans so the object tracks the pointer. `viewport_height_points` is the
@@ -407,6 +469,7 @@ impl Camera {
                     viewport,
                     self.orbit.eye(),
                     self.orbit.forward(),
+                    self.orbit.up(),
                     self.fov_y_radians,
                     near,
                     far,
@@ -419,6 +482,7 @@ impl Camera {
                     viewport,
                     self.fly.position,
                     self.fly.forward(),
+                    Vec3::Z,
                     self.fov_y_radians,
                     near,
                     far,
@@ -459,10 +523,12 @@ impl Camera {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_frame(
     viewport: Rect,
     eye: Vec3,
     forward: Vec3,
+    up_hint: Vec3,
     fov_y_radians: f32,
     near: f32,
     far: f32,
@@ -478,9 +544,9 @@ fn build_frame(
     {
         return None;
     }
-    let right = forward.cross(Vec3::Z).normalize_or_zero();
+    let right = forward.cross(up_hint).normalize_or_zero();
     let up = right.cross(forward).normalize_or_zero();
-    let view = glam::camera::rh::view::look_at_mat4(eye, eye + forward, Vec3::Z);
+    let view = glam::camera::rh::view::look_at_mat4(eye, eye + forward, up_hint);
     let projection = glam::camera::rh::proj::directx::perspective(
         fov_y_radians.clamp(5.0_f32.to_radians(), 120.0_f32.to_radians()),
         (viewport.width() / viewport.height()).max(1.0e-4),
@@ -568,33 +634,33 @@ mod tests {
     #[test]
     fn orbit_drag_right_decreases_yaw() {
         let mut camera = Camera::default();
-        let yaw = camera.orbit.yaw;
+        let yaw = camera.orbit.yaw();
 
         camera.orbit(Vec2::new(40.0, 0.0));
 
         let expected = (yaw - 40.0 * ORBIT_RADIANS_PER_POINT).rem_euclid(TAU);
-        assert!((camera.orbit.yaw - expected).abs() < 1.0e-6);
+        assert!((camera.orbit.yaw() - expected).abs() < 1.0e-6);
     }
 
     #[test]
     fn orbit_drag_left_increases_yaw() {
         let mut camera = Camera::default();
-        let yaw = camera.orbit.yaw;
+        let yaw = camera.orbit.yaw();
 
         camera.orbit(Vec2::new(-40.0, 0.0));
 
-        assert!((camera.orbit.yaw - (yaw + 40.0 * ORBIT_RADIANS_PER_POINT)).abs() < 1.0e-6);
+        assert!((camera.orbit.yaw() - (yaw + 40.0 * ORBIT_RADIANS_PER_POINT)).abs() < 1.0e-6);
     }
 
     #[test]
     fn horizontal_orbit_keeps_world_z_upright() {
         let mut camera = Camera::default();
-        let pitch = camera.orbit.pitch;
+        let pitch = camera.orbit.pitch();
 
         assert!(camera.orbit.right().dot(Vec3::Z).abs() < 1.0e-6);
         camera.orbit(Vec2::new(-80.0, 0.0));
 
-        assert!((camera.orbit.pitch - pitch).abs() < 1.0e-6);
+        assert!((camera.orbit.pitch() - pitch).abs() < 1.0e-6);
         assert!(camera.orbit.right().dot(Vec3::Z).abs() < 1.0e-6);
         assert!(camera.orbit.up().dot(Vec3::Z) > 0.0);
     }
@@ -603,9 +669,70 @@ mod tests {
     fn orbit_allows_vertical_rotation_without_crossing_poles() {
         let mut camera = Camera::default();
         camera.orbit(Vec2::new(0.0, 100_000.0));
-        assert!(camera.orbit.pitch < FRAC_PI_2);
+        assert!(camera.orbit.pitch() < FRAC_PI_2);
         camera.orbit(Vec2::new(0.0, -200_000.0));
-        assert!(camera.orbit.pitch > -FRAC_PI_2);
+        assert!(camera.orbit.pitch() > -FRAC_PI_2);
+    }
+
+    #[test]
+    fn free_orbit_turns_past_the_poles_and_starts_like_upright() {
+        let drag = Vec2::new(0.0, 25.0);
+        let mut upright = Camera::default();
+        upright.orbit(drag);
+        let mut free = Camera::default();
+        free.set_rotation_mode(RotationMode::Free);
+        free.orbit(drag);
+        assert!(free.orbit.eye().abs_diff_eq(upright.orbit.eye(), 1.0e-5));
+
+        // Half a turn over the pole puts world Z upside down on screen.
+        free.orbit(Vec2::new(
+            0.0,
+            std::f32::consts::PI / ORBIT_RADIANS_PER_POINT,
+        ));
+        assert!(free.orbit.up().z < 0.0);
+        assert!(free.frame(viewport()).is_some());
+    }
+
+    #[test]
+    fn free_orbit_looks_straight_down_with_a_finite_frame() {
+        let mut camera = Camera::default();
+        camera.set_rotation_mode(RotationMode::Free);
+        let to_pole = FRAC_PI_2 - camera.orbit.pitch();
+        camera.orbit(Vec2::new(0.0, to_pole / ORBIT_RADIANS_PER_POINT));
+
+        assert!(camera.orbit.forward().z < -0.999_99);
+        let frame = camera.frame(viewport()).expect("finite frame at the pole");
+        assert!(frame.up().abs_diff_eq(camera.orbit.up(), 1.0e-5));
+    }
+
+    #[test]
+    fn roll_needs_free_rotation_and_turns_the_object_clockwise() {
+        let mut camera = Camera::default();
+        let orientation = camera.orbit.orientation;
+        camera.roll(Vec2::new(50.0, 0.0));
+        assert_eq!(camera.orbit.orientation, orientation);
+
+        camera.set_rotation_mode(RotationMode::Free);
+        let eye = camera.orbit.eye();
+        camera.roll(Vec2::new(50.0, 0.0));
+        assert!(camera.orbit.eye().abs_diff_eq(eye, 1.0e-5));
+        // World up now leans towards the right of the screen.
+        assert!(camera.orbit.right().z > 0.0);
+    }
+
+    #[test]
+    fn returning_to_upright_keeps_the_view_direction_and_removes_the_roll() {
+        let mut camera = Camera::default();
+        camera.set_rotation_mode(RotationMode::Free);
+        camera.orbit(Vec2::new(60.0, 40.0));
+        camera.roll(Vec2::new(90.0, 0.0));
+        let forward = camera.orbit.forward();
+
+        camera.set_rotation_mode(RotationMode::Upright);
+
+        assert!(camera.orbit.forward().abs_diff_eq(forward, 1.0e-4));
+        assert!(camera.orbit.right().z.abs() < 1.0e-5);
+        assert!(camera.orbit.up().z > 0.0);
     }
 
     #[test]

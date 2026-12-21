@@ -10,7 +10,7 @@ use egui_kittest::{
 };
 
 use super::{PendingAction, SculptLiteApp};
-use crate::camera::CameraMode;
+use crate::camera::{CameraMode, FlyMovementMode, RotationMode};
 
 const TETRAHEDRON: &str = "solid t
 facet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 0 1 0\nvertex 1 0 0\nendloop\nendfacet
@@ -64,14 +64,24 @@ fn picture(harness: &mut Harness<'_, SculptLiteApp>, name: &str) {
 fn empty_window_offers_import_and_disables_mesh_actions() {
     let mut harness = harness(vec2(1280.0, 800.0));
     picture(&mut harness, "empty");
-    harness.get_by_label("Import an STL mesh");
+    harness.get_by_label("Drop an STL mesh here");
+    let imports: Vec<_> = harness.get_all_by_label("Import STL…").collect();
+    assert_eq!(imports.len(), 2, "in the toolbar and on the start card");
     assert!(
-        !harness
-            .get_by_label("Choose STL…")
-            .accesskit_node()
-            .is_disabled()
+        imports
+            .iter()
+            .all(|node| !node.accesskit_node().is_disabled())
     );
-    for label in ["Export As…", "Undo", "Redo", "Frame", "Orbit", "Fly"] {
+    for label in [
+        "Export as…",
+        "Undo",
+        "Redo",
+        "Frame",
+        "Orbit",
+        "Fly",
+        "Upright",
+        "Free",
+    ] {
         let node = harness.get_by_label(label);
         assert!(node.accesskit_node().is_disabled(), "{label}");
     }
@@ -82,9 +92,19 @@ fn loaded_window_switches_cameras_and_asks_before_discarding() {
     let mut harness = harness(vec2(1280.0, 800.0));
     load(&mut harness);
     picture(&mut harness, "loaded");
+    harness.get_by_label("Free").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().camera.rotation_mode(), RotationMode::Free);
+    picture(&mut harness, "free-rotation");
     harness.get_by_label("Fly").click();
     harness.run_steps(3);
     assert_eq!(harness.state().camera.mode(), CameraMode::Fly);
+    harness.get_by_label("Free flight").click();
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().camera.fly_movement_mode(),
+        FlyMovementMode::Free
+    );
     harness.set_size(vec2(900.0, 600.0));
     harness.run_steps(3);
     picture(&mut harness, "minimum");

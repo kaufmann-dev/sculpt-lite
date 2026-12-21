@@ -16,7 +16,7 @@ use eframe::egui::{
 use glam::Vec3;
 
 use crate::{
-    camera::{Camera, CameraFrame, CameraMode, FlyMovement, FlyMovementMode},
+    camera::{Camera, CameraFrame, CameraMode, FlyMovement, FlyMovementMode, RotationMode},
     history::{
         History, HistoryAction, HistoryDirection, HistoryEntry, LocalEdit, MaskChange,
         MeshSnapshot, PendingMeshReplacement,
@@ -435,7 +435,13 @@ fn shortcut_hint(context: &egui::Context, actions: &[ShortcutAction]) -> String 
     actions
         .iter()
         .flat_map(|&action| shortcuts_for(action))
-        .map(|binding| context.format_shortcut(&binding))
+        .map(|binding| {
+            if binding.modifiers.is_none() {
+                binding.logical_key.symbol_or_name().to_owned()
+            } else {
+                context.format_shortcut(&binding)
+            }
+        })
         .collect::<Vec<_>>()
         .join(" / ")
 }
@@ -594,11 +600,15 @@ impl MeshBounds {
 enum NavigationAction {
     Pan,
     Orbit,
+    Roll,
 }
 
-fn navigation_action(button: PointerButton) -> Option<NavigationAction> {
+fn navigation_action(button: PointerButton, modifiers: Modifiers) -> Option<NavigationAction> {
     match button {
         PointerButton::Secondary => Some(NavigationAction::Pan),
+        PointerButton::Middle if modifiers.ctrl || modifiers.command => {
+            Some(NavigationAction::Roll)
+        }
         PointerButton::Middle => Some(NavigationAction::Orbit),
         _ => None,
     }
@@ -708,12 +718,18 @@ fn fly_movement_mode_label(mode: FlyMovementMode) -> &'static str {
 
 fn quick_controls_copy(
     mode: CameraMode,
+    rotation_mode: RotationMode,
     fly_movement_mode: FlyMovementMode,
 ) -> (&'static str, &'static str) {
     match mode {
         CameraMode::Orbit => (
             "LMB drag · Shift smooth · Ctrl invert",
-            "RMB drag pan · MMB drag orbit · Wheel zoom",
+            match rotation_mode {
+                RotationMode::Upright => "RMB drag pan · MMB drag orbit · Wheel zoom",
+                RotationMode::Free => {
+                    "RMB drag pan · MMB drag orbit · Ctrl+MMB drag roll · Wheel zoom"
+                }
+            },
         ),
         CameraMode::Fly => match fly_movement_mode {
             FlyMovementMode::Level => (
@@ -2456,7 +2472,7 @@ impl SculptLiteApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui::brand_mark(ui, &self.logo, Vec2::new(24.0, 28.0), 22.0);
-                    if Button::new("Import STL", Kind::Secondary)
+                    if Button::new("Import STL…", Kind::Secondary)
                         .icon(Icon::Import)
                         .enabled(actions_ready)
                         .show(ui)
@@ -2465,7 +2481,7 @@ impl SculptLiteApp {
                     {
                         self.request_action(PendingAction::OpenDialog, context);
                     }
-                    if Button::new("Export As…", Kind::Secondary)
+                    if Button::new("Export as…", Kind::Secondary)
                         .icon(Icon::Export)
                         .enabled(mesh_ready)
                         .show(ui)
@@ -2521,27 +2537,36 @@ impl SculptLiteApp {
                     if let Some(mode) = camera_mode {
                         self.set_camera_mode(mode, context);
                     }
-                    if self.camera.mode() == CameraMode::Fly {
-                        let mut movement_mode = self.camera.fly_movement_mode();
-                        ui.add_enabled_ui(mesh_ready && !self.fly_captured, |ui| {
-                            egui::ComboBox::from_id_salt("fly_movement_mode")
-                                .selected_text(fly_movement_mode_label(movement_mode))
-                                .show_ui(ui, |ui| {
-                                    for mode in [FlyMovementMode::Level, FlyMovementMode::Free] {
-                                        ui.selectable_value(
-                                            &mut movement_mode,
-                                            mode,
-                                            fly_movement_mode_label(mode),
-                                        );
-                                    }
-                                })
-                                .response
-                                .on_hover_text(
+                    ui.add_enabled_ui(mesh_ready && !self.fly_captured, |ui| {
+                        ui.set_max_width(150.0);
+                        match self.camera.mode() {
+                            CameraMode::Orbit => {
+                                if let Some(mode) = ui::segmented_toggle(
+                                    ui,
+                                    self.camera.rotation_mode(),
+                                    &[
+                                        (RotationMode::Upright, "Upright"),
+                                        (RotationMode::Free, "Free"),
+                                    ],
+                                    "Upright keeps Z up while orbiting. Free turns in every \
+                                     direction, and Ctrl/Cmd + middle-drag rolls.",
+                                ) {
+                                    self.camera.set_rotation_mode(mode);
+                                }
+                            }
+                            CameraMode::Fly => {
+                                if let Some(mode) = ui::segmented_toggle(
+                                    ui,
+                                    self.camera.fly_movement_mode(),
+                                    &[FlyMovementMode::Level, FlyMovementMode::Free]
+                                        .map(|mode| (mode, fly_movement_mode_label(mode))),
                                     "Choose whether W/S stays level or follows look pitch",
-                                );
-                        });
-                        self.camera.set_fly_movement_mode(movement_mode);
-                    }
+                                ) {
+                                    self.camera.set_fly_movement_mode(mode);
+                                }
+                            }
+                        }
+                    });
                     if Button::new("Wireframe", Kind::Secondary)
                         .icon(Icon::Wireframe)
                         .selected(self.wireframe)
@@ -2576,7 +2601,10 @@ impl SculptLiteApp {
                         .as_ref()
                         .is_some_and(|document| document.mesh.is_some());
                 let footer_height = match self.camera.mode() {
-                    CameraMode::Orbit => 58.0,
+                    CameraMode::Orbit => match self.camera.rotation_mode() {
+                        RotationMode::Upright => 58.0,
+                        RotationMode::Free => 74.0,
+                    },
                     CameraMode::Fly => 88.0,
                 };
                 egui::ScrollArea::vertical()
@@ -2933,11 +2961,16 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     let mib = self.history.bytes_used() as f64 / (1024.0 * 1024.0);
                     let budget_mib = self.history.byte_budget() as f64 / (1024.0 * 1024.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
-ui::readout(ui, &format!("Undo: {mib:.1} / {budget_mib:.0} MiB"));
+                    ui::readout(ui, &format!("Undo: {mib:.1} / {budget_mib:.0} MiB"));
                     ui::note(ui, "Shift: smooth · Ctrl: invert");
                     match self.camera.mode() {
                         CameraMode::Orbit => {
-                            ui::note(ui, "RMB: pan · MMB: orbit · Wheel: zoom");
+                            ui::note(ui, match self.camera.rotation_mode() {
+                                RotationMode::Upright => "RMB: pan · MMB: orbit · Wheel: zoom",
+                                RotationMode::Free => {
+                                    "RMB: pan · MMB: orbit · Ctrl+MMB: roll · Wheel: zoom"
+                                }
+                            });
                         }
                         CameraMode::Fly => {
                             let movement = match self.camera.fly_movement_mode() {
@@ -3010,16 +3043,20 @@ ui::readout(ui, &format!("Undo: {mib:.1} / {budget_mib:.0} MiB"));
                         ui.label(RichText::new(progress).size(12.0).color(theme::MUTED));
                         return;
                     }
-                    ui.label(RichText::new("Import an STL mesh").size(17.0));
+                    ui.label(RichText::new("Drop an STL mesh here").size(17.0));
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Choose a file, or drop one anywhere in this window")
-                            .size(12.0)
-                            .color(theme::MUTED),
+                        RichText::new(
+                            "Sculpt, remesh and export · Everything stays on this computer",
+                        )
+                        .size(12.0)
+                        .color(theme::MUTED),
                     );
                     ui.add_space(14.0);
-                    if Button::new("Choose STL…", Kind::Primary)
-                        .icon(Icon::FolderOpen)
+                    let shortcut = shortcut_hint(context, &[ShortcutAction::Open]);
+                    if Button::new("Import STL…", Kind::Primary)
+                        .icon(Icon::Import)
+                        .shortcut(&shortcut)
                         .enabled(self.file_dialog.is_none())
                         .show(ui)
                         .clicked()
@@ -3056,11 +3093,12 @@ ui::readout(ui, &format!("Undo: {mib:.1} / {budget_mib:.0} MiB"));
                     .or_else(|| context.pointer_latest_pos());
                 match self.camera.mode() {
                     CameraMode::Orbit => {
-                        let pointer_delta = context.input(|input| input.pointer.delta());
+                        let (pointer_delta, modifiers) =
+                            context.input(|input| (input.pointer.delta(), input.modifiers));
                         let navigation = if response.dragged_by(PointerButton::Secondary) {
-                            navigation_action(PointerButton::Secondary)
+                            navigation_action(PointerButton::Secondary, modifiers)
                         } else if response.dragged_by(PointerButton::Middle) {
-                            navigation_action(PointerButton::Middle)
+                            navigation_action(PointerButton::Middle, modifiers)
                         } else {
                             None
                         };
@@ -3069,6 +3107,10 @@ ui::readout(ui, &format!("Undo: {mib:.1} / {budget_mib:.0} MiB"));
                                 self.camera.pan(pointer_delta, rect.height());
                             }
                             Some(NavigationAction::Orbit) => self.camera.orbit(pointer_delta),
+                            Some(NavigationAction::Roll) => match self.camera.rotation_mode() {
+                                RotationMode::Upright => self.camera.orbit(pointer_delta),
+                                RotationMode::Free => self.camera.roll(pointer_delta),
+                            },
                             None => {}
                         }
                         if response.hovered() {
@@ -3156,8 +3198,11 @@ ui::readout(ui, &format!("Undo: {mib:.1} / {budget_mib:.0} MiB"));
                 let mut quick_controls_rect = Rect::NOTHING;
                 if self.show_quick_controls && has_mesh {
                     let mode = self.camera.mode();
-                    let (sculpt_controls, view_controls) =
-                        quick_controls_copy(mode, self.camera.fly_movement_mode());
+                    let (sculpt_controls, view_controls) = quick_controls_copy(
+                        mode,
+                        self.camera.rotation_mode(),
+                        self.camera.fly_movement_mode(),
+                    );
                     let view_label = match mode {
                         CameraMode::Orbit => "Orbit",
                         CameraMode::Fly => "Fly",
@@ -3590,7 +3635,7 @@ ui::readout(ui, &format!("Undo: {mib:.1} / {budget_mib:.0} MiB"));
             &[
                 ("Cancel", Kind::Secondary),
                 ("Discard changes", Kind::Danger),
-                ("Export As…", Kind::Primary),
+                ("Export as…", Kind::Primary),
             ],
             |ui| {
                 ui.label("The current sculpt has changes that have not been exported.");
@@ -3964,33 +4009,57 @@ mod tests {
     #[test]
     fn navigation_uses_right_drag_to_pan_and_middle_drag_to_orbit() {
         assert_eq!(
-            navigation_action(PointerButton::Secondary),
+            navigation_action(PointerButton::Secondary, Modifiers::NONE),
             Some(NavigationAction::Pan)
         );
         assert_eq!(
-            navigation_action(PointerButton::Middle),
+            navigation_action(PointerButton::Middle, Modifiers::NONE),
             Some(NavigationAction::Orbit)
         );
-        assert_eq!(navigation_action(PointerButton::Primary), None);
+        assert_eq!(
+            navigation_action(PointerButton::Middle, Modifiers::CTRL),
+            Some(NavigationAction::Roll)
+        );
+        assert_eq!(
+            navigation_action(PointerButton::Primary, Modifiers::NONE),
+            None
+        );
     }
 
     #[test]
     fn quick_controls_copy_matches_the_active_camera_mode() {
-        let (orbit_sculpt, orbit_view) =
-            quick_controls_copy(CameraMode::Orbit, FlyMovementMode::Level);
+        let (orbit_sculpt, orbit_view) = quick_controls_copy(
+            CameraMode::Orbit,
+            RotationMode::Upright,
+            FlyMovementMode::Level,
+        );
         assert!(orbit_sculpt.contains("LMB drag"));
         assert!(orbit_view.contains("RMB drag pan"));
         assert!(orbit_view.contains("MMB drag orbit"));
+        assert!(!orbit_view.contains("roll"));
+        let (_, free_orbit_view) = quick_controls_copy(
+            CameraMode::Orbit,
+            RotationMode::Free,
+            FlyMovementMode::Level,
+        );
+        assert!(free_orbit_view.contains("Ctrl+MMB drag roll"));
 
-        let (level_sculpt, level_view) =
-            quick_controls_copy(CameraMode::Fly, FlyMovementMode::Level);
+        let (level_sculpt, level_view) = quick_controls_copy(
+            CameraMode::Fly,
+            RotationMode::Upright,
+            FlyMovementMode::Level,
+        );
         assert_eq!(level_sculpt, orbit_sculpt);
         assert!(level_view.contains("Hold RMB"));
         assert!(level_view.contains("WASD horizontal"));
         assert!(level_view.contains("Shift/Space down/up"));
         assert!(level_view.contains("Ctrl boost"));
 
-        let (free_sculpt, free_view) = quick_controls_copy(CameraMode::Fly, FlyMovementMode::Free);
+        let (free_sculpt, free_view) = quick_controls_copy(
+            CameraMode::Fly,
+            RotationMode::Upright,
+            FlyMovementMode::Free,
+        );
         assert_eq!(free_sculpt, orbit_sculpt);
         assert!(free_view.contains("W/S follow look"));
         assert!(free_view.contains("A/D strafe"));
@@ -4378,7 +4447,7 @@ mod tests {
             );
             assert_eq!(
                 shortcut_label(ui.ctx(), "Off", &[ShortcutAction::SetSymmetry(None)]),
-                "Off (Backslash)"
+                "Off (\\)"
             );
         });
     }

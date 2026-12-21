@@ -5,7 +5,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/sculpt-lite.ico")
             .set("ProductName", "SculptLite")
-            .set("FileDescription", "Native focused STL mesh sculpting tool")
+            .set("FileDescription", "Sculpt and export STL meshes")
             .set("OriginalFilename", "sculpt-lite.exe")
             .set("InternalName", "sculpt-lite")
             .set("LegalCopyright", "Copyright David Kaufmann");

@@ -46,6 +46,7 @@ fn run(initial_path: Option<std::path::PathBuf>) -> eframe::Result<()> {
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 600.0])
             .with_icon(icon),
+        centered: true,
         renderer: eframe::Renderer::Wgpu,
         depth_buffer: renderer::REQUIRED_DEPTH_BITS,
         ..Default::default()
