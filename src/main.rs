@@ -8,6 +8,8 @@ mod renderer;
 mod sculpt;
 mod stl;
 mod stroke;
+mod theme;
+mod ui;
 mod voxel_remesh;
 
 const ICON_BYTES: &[u8] = include_bytes!("../assets/sculpt-lite.png");

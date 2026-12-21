@@ -11,7 +11,7 @@ use std::{
 
 use eframe::egui::{
     self, Align, Align2, Color32, Key, KeyboardShortcut, Layout, Modifiers, PointerButton, Pos2,
-    Rect, RichText, Sense, Vec2,
+    Rect, RichText, Sense, TextureHandle, Vec2,
 };
 use glam::Vec3;
 
@@ -28,6 +28,8 @@ use crate::{
     },
     stl::{ImportReport, load_stl, save_stl_atomic},
     stroke::{MAX_DABS_PER_FRAME, StrokeSampler},
+    theme,
+    ui::{self, Button, Icon, Kind},
     voxel_remesh::{
         DEFAULT_REMESH_RESOLUTION, MAX_REMESH_RESOLUTION, MIN_REMESH_RESOLUTION, VoxelRemeshOutput,
         VoxelRemeshSettings, source_eligibility, voxel_remesh,
@@ -1197,6 +1199,7 @@ impl BackgroundTask {
 }
 
 pub struct SculptLiteApp {
+    logo: TextureHandle,
     renderer: Option<ViewportRenderer>,
     renderer_error: Option<String>,
     camera: Camera,
@@ -1238,7 +1241,7 @@ impl SculptLiteApp {
             Err(error) => (None, Some(error.to_string())),
         };
 
-        creation_context.egui_ctx.set_visuals(egui::Visuals::dark());
+        theme::apply(&creation_context.egui_ctx);
 
         let mesh_preparer = renderer.as_ref().map(ViewportRenderer::mesh_preparer);
         let (worker, worker_error) =
@@ -1251,6 +1254,7 @@ impl SculptLiteApp {
             };
 
         let mut app = Self {
+            logo: ui::load_logo(&creation_context.egui_ctx),
             renderer,
             renderer_error,
             camera: Camera::default(),
@@ -2434,116 +2438,136 @@ impl SculptLiteApp {
     }
 
     fn top_bar(&mut self, root_ui: &mut egui::Ui, context: &egui::Context) {
-        egui::Panel::top("top_bar").show(root_ui, |ui| {
-            let actions_ready = self.background_task.is_none()
-                && self.file_dialog.is_none()
-                && !self.sculpt.is_stroking();
-            let mesh_ready = actions_ready
-                && self
-                    .document
-                    .as_ref()
-                    .is_some_and(|document| document.mesh.is_some());
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(actions_ready, egui::Button::new("Import STL"))
-                    .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Open]))
-                    .clicked()
-                {
-                    self.request_action(PendingAction::OpenDialog, context);
-                }
-                if ui
-                    .add_enabled(mesh_ready, egui::Button::new("Export As…"))
-                    .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Export]))
-                    .clicked()
-                {
-                    self.export_as(None, context);
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(
+        egui::Panel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(10, 7)),
+            )
+            .show(root_ui, |ui| {
+                let actions_ready = self.background_task.is_none()
+                    && self.file_dialog.is_none()
+                    && !self.sculpt.is_stroking();
+                let mesh_ready = actions_ready
+                    && self
+                        .document
+                        .as_ref()
+                        .is_some_and(|document| document.mesh.is_some());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui::brand_mark(ui, &self.logo, Vec2::new(24.0, 28.0), 22.0);
+                    if Button::new("Import STL", Kind::Secondary)
+                        .icon(Icon::Import)
+                        .enabled(actions_ready)
+                        .show(ui)
+                        .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Open]))
+                        .clicked()
+                    {
+                        self.request_action(PendingAction::OpenDialog, context);
+                    }
+                    if Button::new("Export As…", Kind::Secondary)
+                        .icon(Icon::Export)
+                        .enabled(mesh_ready)
+                        .show(ui)
+                        .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Export]))
+                        .clicked()
+                    {
+                        self.export_as(None, context);
+                    }
+                    ui::separator(ui);
+                    if ui::icon_button(
+                        ui,
+                        Icon::Undo,
+                        "Undo",
                         mesh_ready && self.history.can_undo(),
-                        egui::Button::new("Undo"),
+                        &shortcut_label(context, "Undo", &[ShortcutAction::Undo]),
                     )
-                    .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Undo]))
                     .clicked()
-                {
-                    self.undo(context);
-                }
-                if ui
-                    .add_enabled(
+                    {
+                        self.undo(context);
+                    }
+                    if ui::icon_button(
+                        ui,
+                        Icon::Redo,
+                        "Redo",
                         mesh_ready && self.history.can_redo(),
-                        egui::Button::new("Redo"),
+                        &shortcut_label(context, "Redo", &[ShortcutAction::Redo]),
                     )
-                    .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Redo]))
                     .clicked()
-                {
-                    self.redo(context);
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(mesh_ready, egui::Button::new("Frame"))
-                    .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Frame]))
-                    .clicked()
-                {
-                    self.frame_mesh(context);
-                }
-                let camera_shortcut =
-                    shortcut_tooltip(context, &[ShortcutAction::ToggleCameraMode]);
-                if ui
-                    .add_enabled(
-                        mesh_ready,
-                        egui::Button::selectable(self.camera.mode() == CameraMode::Orbit, "Orbit"),
-                    )
-                    .on_hover_text(&camera_shortcut)
-                    .clicked()
-                {
-                    self.set_camera_mode(CameraMode::Orbit, context);
-                }
-                if ui
-                    .add_enabled(
-                        mesh_ready,
-                        egui::Button::selectable(self.camera.mode() == CameraMode::Fly, "Fly"),
-                    )
-                    .on_hover_text(&camera_shortcut)
-                    .clicked()
-                {
-                    self.set_camera_mode(CameraMode::Fly, context);
-                }
-                if self.camera.mode() == CameraMode::Fly {
-                    let mut movement_mode = self.camera.fly_movement_mode();
-                    ui.add_enabled_ui(mesh_ready && !self.fly_captured, |ui| {
-                        egui::ComboBox::from_id_salt("fly_movement_mode")
-                            .selected_text(fly_movement_mode_label(movement_mode))
-                            .show_ui(ui, |ui| {
-                                for mode in [FlyMovementMode::Level, FlyMovementMode::Free] {
-                                    ui.selectable_value(
-                                        &mut movement_mode,
-                                        mode,
-                                        fly_movement_mode_label(mode),
-                                    );
-                                }
-                            })
-                            .response
-                            .on_hover_text("Choose whether W/S stays level or follows look pitch");
-                    });
-                    self.camera.set_fly_movement_mode(movement_mode);
-                }
-                let wireframe_label =
-                    shortcut_label(context, "Wireframe", &[ShortcutAction::ToggleWireframe]);
-                ui.checkbox(&mut self.wireframe, wireframe_label);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("SculptLite").strong());
+                    {
+                        self.redo(context);
+                    }
+                    ui::separator(ui);
+                    if Button::new("Frame", Kind::Secondary)
+                        .icon(Icon::Frame)
+                        .enabled(mesh_ready)
+                        .show(ui)
+                        .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Frame]))
+                        .clicked()
+                    {
+                        self.frame_mesh(context);
+                    }
+                    let camera_mode = ui
+                        .add_enabled_ui(mesh_ready, |ui| {
+                            ui.set_max_width(116.0);
+                            ui::segmented_toggle(
+                                ui,
+                                self.camera.mode(),
+                                &[(CameraMode::Orbit, "Orbit"), (CameraMode::Fly, "Fly")],
+                                &shortcut_tooltip(context, &[ShortcutAction::ToggleCameraMode]),
+                            )
+                        })
+                        .inner;
+                    if let Some(mode) = camera_mode {
+                        self.set_camera_mode(mode, context);
+                    }
+                    if self.camera.mode() == CameraMode::Fly {
+                        let mut movement_mode = self.camera.fly_movement_mode();
+                        ui.add_enabled_ui(mesh_ready && !self.fly_captured, |ui| {
+                            egui::ComboBox::from_id_salt("fly_movement_mode")
+                                .selected_text(fly_movement_mode_label(movement_mode))
+                                .show_ui(ui, |ui| {
+                                    for mode in [FlyMovementMode::Level, FlyMovementMode::Free] {
+                                        ui.selectable_value(
+                                            &mut movement_mode,
+                                            mode,
+                                            fly_movement_mode_label(mode),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Choose whether W/S stays level or follows look pitch",
+                                );
+                        });
+                        self.camera.set_fly_movement_mode(movement_mode);
+                    }
+                    if Button::new("Wireframe", Kind::Secondary)
+                        .icon(Icon::Wireframe)
+                        .selected(self.wireframe)
+                        .show(ui)
+                        .on_hover_text(shortcut_tooltip(
+                            context,
+                            &[ShortcutAction::ToggleWireframe],
+                        ))
+                        .clicked()
+                    {
+                        self.wireframe = !self.wireframe;
+                    }
                 });
             });
-        });
     }
 
     fn tool_panel(&mut self, root_ui: &mut egui::Ui) {
         egui::Panel::left("tools")
             .resizable(false)
-            .default_size(240.0)
+            .exact_size(264.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(egui::Margin::same(10)),
+            )
             .show(root_ui, |ui| {
-                ui.heading("Sculpt");
                 let mesh_ready = self.background_task.is_none()
                     && self.file_dialog.is_none()
                     && !self.sculpt.is_stroking()
@@ -2551,47 +2575,41 @@ impl SculptLiteApp {
                         .document
                         .as_ref()
                         .is_some_and(|document| document.mesh.is_some());
-                ui.separator();
-
-                let footer_height = 50.0;
+                let footer_height = match self.camera.mode() {
+                    CameraMode::Orbit => 58.0,
+                    CameraMode::Fly => 88.0,
+                };
                 egui::ScrollArea::vertical()
                     .max_height((ui.available_height() - footer_height).max(0.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Tools").strong());
+                        ui.spacing_mut().item_spacing.y = theme::SPACING;
+                        ui::section_label(ui, "Tools");
                         ui.add_enabled_ui(mesh_ready, |ui| {
                             let spacing = 6.0;
-                            let button_width =
-                                two_column_item_width(ui.available_width(), spacing);
+                            let width = two_column_item_width(ui.available_width(), spacing);
                             egui::Grid::new("tool_grid")
                                 .num_columns(2)
-                                .spacing([spacing, 6.0])
+                                .spacing([spacing, spacing])
                                 .show(ui, |ui| {
                                     for (index, tool) in SculptTool::ALL.into_iter().enumerate() {
                                         let action = ShortcutAction::SelectTool(tool);
                                         let key = shortcut_hint(ui.ctx(), &[action]);
-                                        let selected = self.tool == tool;
-                                        let mut text = RichText::new(shortcut_label(
-                                            ui.ctx(),
+                                        let name =
+                                            shortcut_label(ui.ctx(), tool.label(), &[action]);
+                                        if ui::tool_button(
+                                            ui,
                                             tool.label(),
-                                            &[action],
-                                        ));
-                                        if selected {
-                                            text = text.strong();
-                                        }
-                                        let mut button = egui::Button::selectable(selected, text);
-                                        if selected {
-                                            button = button
-                                                .fill(ui.visuals().selection.bg_fill)
-                                                .stroke(ui.visuals().selection.stroke);
-                                        }
-                                        if ui
-                                            .add_sized([button_width, 30.0], button)
-                                            .on_hover_text(format!(
-                                                "{}\nShortcut: {key}",
-                                                tool.description()
-                                            ))
-                                            .clicked()
+                                            &key,
+                                            &name,
+                                            self.tool == tool,
+                                            width,
+                                        )
+                                        .on_hover_text(format!(
+                                            "{}\nShortcut: {key}",
+                                            tool.description()
+                                        ))
+                                        .clicked()
                                         {
                                             self.tool = tool;
                                         }
@@ -2602,12 +2620,10 @@ impl SculptLiteApp {
                                 });
                         });
 
-                        ui.separator();
-                        egui::CollapsingHeader::new(RichText::new("Brush").strong())
-                            .default_open(true)
-                            .show(ui, |ui| {
+                        ui::section(ui, "brush_section", "Brush", true, |ui| {
                                 ui.add_enabled_ui(mesh_ready, |ui| {
-                                    ui.label(shortcut_label(
+                                    {
+let label = shortcut_label(
                                         ui.ctx(),
                                         "Radius",
                                         &[
@@ -2618,16 +2634,18 @@ impl SculptLiteApp {
                                                 ShortcutDirection::Increase,
                                             ),
                                         ],
-                                    ));
-                                    ui.add(
-                                        egui::Slider::new(
+                                    );
+ui::field_label(ui, &label);
+}
+                                    ui::slider(ui, egui::Slider::new(
                                             &mut self.brush_radius_points,
                                             MIN_BRUSH_RADIUS_POINTS..=MAX_BRUSH_RADIUS_POINTS,
                                         )
                                         .suffix(" px")
                                         .logarithmic(true),
                                     );
-                                    ui.label(shortcut_label(
+                                    {
+let label = shortcut_label(
                                         ui.ctx(),
                                         "Strength",
                                         &[
@@ -2638,12 +2656,15 @@ impl SculptLiteApp {
                                                 ShortcutDirection::Increase,
                                             ),
                                         ],
-                                    ));
-                                    ui.add(egui::Slider::new(
+                                    );
+ui::field_label(ui, &label);
+}
+                                    ui::slider(ui, egui::Slider::new(
                                         &mut self.brush.strength,
                                         0.01..=1.0,
                                     ));
-                                    ui.label(shortcut_label(
+                                    {
+let label = shortcut_label(
                                         ui.ctx(),
                                         "Hardness",
                                         &[
@@ -2654,8 +2675,10 @@ impl SculptLiteApp {
                                                 ShortcutDirection::Increase,
                                             ),
                                         ],
-                                    ));
-                                    ui.add(egui::Slider::new(
+                                    );
+ui::field_label(ui, &label);
+}
+                                    ui::slider(ui, egui::Slider::new(
                                         &mut self.brush.falloff,
                                         0.0..=0.95,
                                     ));
@@ -2664,23 +2687,23 @@ impl SculptLiteApp {
                                         "Invert brush",
                                         &[ShortcutAction::ToggleBrushInvert],
                                     );
-                                    ui.checkbox(&mut self.brush.invert, invert_label);
+                                    ui::checkbox(ui, &mut self.brush.invert, &invert_label);
                                 });
                             });
 
-                        ui.separator();
-                        egui::CollapsingHeader::new(RichText::new("Stroke").strong())
-                            .default_open(true)
-                            .show(ui, |ui| {
+                        ui::section(ui, "stroke_section", "Stroke", true, |ui| {
                                 ui.add_enabled_ui(mesh_ready, |ui| {
                                     let supports_application = self.tool != SculptTool::Grab;
                                     let current = self.stroke_behaviors.get(self.tool);
                                     let mut selected = current;
-                                    ui.label(shortcut_label(
+                                    {
+let label = shortcut_label(
                                         ui.ctx(),
                                         "Application",
                                         &[ShortcutAction::CycleStrokeApplication],
-                                    ));
+                                    );
+ui::field_label(ui, &label);
+}
                                     ui.add_enabled_ui(supports_application, |ui| {
                                         egui::ComboBox::from_id_salt("stroke_application")
                                             .width(ui.available_width())
@@ -2705,28 +2728,28 @@ impl SculptLiteApp {
                                         );
                                     }
                                     if !supports_application {
-                                        ui.small("Grab is movement-driven.");
+                                        ui::note(ui, "Grab is movement-driven.");
                                     } else {
-                                        ui.small(selected.description());
+                                        ui::note(ui, selected.description());
                                     }
-                                    ui.label("Rate");
-                                    ui.add_enabled(
-                                        supports_application
-                                            && selected.method == StrokeMethod::Airbrush,
-                                        egui::Slider::new(
-                                            &mut self.airbrush_dabs_per_second,
-                                            MIN_AIRBRUSH_DABS_PER_SECOND
-                                                ..=MAX_AIRBRUSH_DABS_PER_SECOND,
-                                        )
-                                        .suffix(" dabs/s"),
-                                    );
+                                    ui::field_label(ui, "Rate");
+                                    let airbrush = supports_application
+                                        && selected.method == StrokeMethod::Airbrush;
+                                    ui.add_enabled_ui(airbrush, |ui| {
+                                        ui::slider(
+                                            ui,
+                                            egui::Slider::new(
+                                                &mut self.airbrush_dabs_per_second,
+                                                MIN_AIRBRUSH_DABS_PER_SECOND
+                                                    ..=MAX_AIRBRUSH_DABS_PER_SECOND,
+                                            )
+                                            .suffix(" dabs/s"),
+                                        );
+                                    });
                                 });
                             });
 
-                        ui.separator();
-                        egui::CollapsingHeader::new(RichText::new("Symmetry").strong())
-                            .default_open(true)
-                            .show(ui, |ui| {
+                        ui::section(ui, "symmetry_section", "Symmetry", true, |ui| {
                                 ui.add_enabled_ui(mesh_ready, |ui| {
                                     egui::ComboBox::from_id_salt("symmetry")
                                         .width(ui.available_width())
@@ -2782,27 +2805,21 @@ impl SculptLiteApp {
                                 });
                             });
 
-                        ui.separator();
-                        egui::CollapsingHeader::new(RichText::new("Mask").strong())
-                            .default_open(true)
-                            .show(ui, |ui| {
+                        ui::section(ui, "mask_section", "Mask", true, |ui| {
                                 ui.add_enabled_ui(mesh_ready, |ui| {
                                     if self.tool == SculptTool::Mask {
-                                        ui.colored_label(
-                                            ui.visuals().selection.bg_fill,
-                                            "Mask painting active",
-                                        );
-                                        ui.small("Paint to protect the surface; hold Ctrl to erase.");
+                                        ui.label("Mask painting active");
+                                        ui::note(ui, "Paint to protect the surface; hold Ctrl to erase.");
                                     } else {
-                                        ui.small("Masks protect the surface from sculpting tools.");
+                                        ui::note(ui, "Masks protect the surface from sculpting tools.");
                                     }
                                     ui.horizontal(|ui| {
                                         let width = two_column_item_width(
                                             ui.available_width(),
                                             ui.spacing().item_spacing.x,
                                         );
-                                        if ui
-                                            .add_sized([width, 26.0], egui::Button::new("Clear"))
+                                        if Button::new("Clear", Kind::Secondary)
+.show_sized(ui, width)
                                             .on_hover_text(shortcut_tooltip(
                                                 ui.ctx(),
                                                 &[ShortcutAction::ClearMask],
@@ -2811,8 +2828,8 @@ impl SculptLiteApp {
                                         {
                                             self.edit_mask(false);
                                         }
-                                        if ui
-                                            .add_sized([width, 26.0], egui::Button::new("Invert"))
+                                        if Button::new("Invert", Kind::Secondary)
+.show_sized(ui, width)
                                             .on_hover_text(shortcut_tooltip(
                                                 ui.ctx(),
                                                 &[ShortcutAction::InvertMask],
@@ -2825,7 +2842,6 @@ impl SculptLiteApp {
                                 });
                             });
 
-                        ui.separator();
                         let mesh_heading = self.document.as_ref().map_or_else(
                             || "Mesh · none".to_owned(),
                             |document| {
@@ -2838,45 +2854,47 @@ impl SculptLiteApp {
                             },
                         );
                         let mut remesh_requested = false;
-                        egui::CollapsingHeader::new(RichText::new(mesh_heading).strong())
-                            .id_salt("mesh_section")
-                            .default_open(false)
-                            .show(ui, |ui| {
+                        ui::section(ui, "mesh_section", &mesh_heading, false, |ui| {
                                 if let Some(document) = &self.document {
                                     if let Some(mesh) = &document.mesh {
-                                        ui.label(format!(
-                                            "{} vertices · {} faces",
-                                            grouped(mesh.positions.len()),
+                                        ui::readout(ui, &format!(
+                                            "{} vertices",
+                                            grouped(mesh.positions.len())
+                                        ));
+                                        ui::readout(ui, &format!(
+                                            "{} faces",
                                             grouped(mesh.triangles.len())
                                         ));
                                         if let Some((minimum, maximum)) =
                                             document.bounds.map(MeshBounds::min_max)
                                         {
                                             let size = maximum - minimum;
-                                            ui.label(format!(
+                                            ui::readout(ui, &format!(
                                                 "{:.1} × {:.1} × {:.1}",
                                                 size.x, size.y, size.z
                                             ));
                                         }
                                     } else {
-                                        ui.label("Mesh operation in progress");
+                                        ui::note(ui, "Mesh operation in progress");
                                     }
                                 } else {
-                                    ui.label("Import an STL mesh to begin sculpting.");
+                                    ui::note(ui, "Import an STL mesh to begin sculpting.");
                                 }
 
-                                ui.separator();
-                                ui.label(format!(
+                                ui::hairline(ui);
+                                ui::field_label(ui, &format!(
                                     "Voxel resolution (default {DEFAULT_REMESH_RESOLUTION})"
                                 ));
-                                ui.add_enabled(
-                                    mesh_ready,
-                                    egui::Slider::new(
-                                        &mut self.voxel_remesh_settings.resolution,
-                                        MIN_REMESH_RESOLUTION..=MAX_REMESH_RESOLUTION,
-                                    )
-                                    .suffix(" cells"),
-                                );
+                                ui.add_enabled_ui(mesh_ready, |ui| {
+                                    ui::slider(
+                                        ui,
+                                        egui::Slider::new(
+                                            &mut self.voxel_remesh_settings.resolution,
+                                            MIN_REMESH_RESOLUTION..=MAX_REMESH_RESOLUTION,
+                                        )
+                                        .suffix(" cells"),
+                                    );
+                                });
                                 if let Some((minimum, maximum)) = self
                                     .document
                                     .as_ref()
@@ -2886,27 +2904,22 @@ impl SculptLiteApp {
                                     let longest_axis = (maximum - minimum).max_element();
                                     let size = longest_axis
                                         / self.voxel_remesh_settings.resolution as f32;
-                                    ui.small(format!("Voxel size: {size:.6}"));
+                                    ui::readout(ui, &format!("Voxel size: {size:.6}"));
                                 }
-                                ui.small(
-                                    RichText::new(
-                                        "Sub-voxel features can disappear or merge. This replaces the whole mesh.",
-                                    )
-                                    .color(Color32::YELLOW),
-                                );
+                                ui.label(RichText::new("Sub-voxel features can disappear or merge. This replaces the whole mesh.").size(11.5).color(theme::WARNING));
 
                                 let disabled_reason = self
                                     .document
                                     .as_ref()
                                     .and_then(|document| document.remesh_disabled_reason.as_deref());
                                 if let Some(reason) = disabled_reason {
-                                    ui.small(RichText::new(reason).color(Color32::LIGHT_RED));
+                                    ui.label(RichText::new(reason).size(11.5).color(theme::ERROR));
                                 }
-                                let button = ui.add_enabled(
-                                    mesh_ready && disabled_reason.is_none(),
-                                    egui::Button::new("Voxel remesh"),
-                                );
-                                if button.clicked() {
+                                let width = ui.available_width();
+if Button::new("Voxel remesh", Kind::Secondary)
+.enabled(mesh_ready && disabled_reason.is_none())
+.show_sized(ui, width)
+.clicked() {
                                     remesh_requested = true;
                                 }
                             });
@@ -2915,22 +2928,23 @@ impl SculptLiteApp {
                         }
                     });
 
-                ui.separator();
+                ui::hairline(ui);
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     let mib = self.history.bytes_used() as f64 / (1024.0 * 1024.0);
                     let budget_mib = self.history.byte_budget() as f64 / (1024.0 * 1024.0);
-                    ui.small(format!("Undo: {mib:.1} / {budget_mib:.0} MiB"));
-                    ui.small("Shift: smooth · Ctrl: invert");
+                    ui.spacing_mut().item_spacing.y = 2.0;
+ui::readout(ui, &format!("Undo: {mib:.1} / {budget_mib:.0} MiB"));
+                    ui::note(ui, "Shift: smooth · Ctrl: invert");
                     match self.camera.mode() {
                         CameraMode::Orbit => {
-                            ui.small("RMB: pan · MMB: orbit · Wheel: zoom");
+                            ui::note(ui, "RMB: pan · MMB: orbit · Wheel: zoom");
                         }
                         CameraMode::Fly => {
                             let movement = match self.camera.fly_movement_mode() {
                                 FlyMovementMode::Level => "WASD: horizontal",
                                 FlyMovementMode::Free => "W/S: follow look · A/D: strafe",
                             };
-                            ui.small(format!(
+                            ui::note(ui, &format!(
                                 "Hold RMB: look/fly · {movement} · Shift/Space: height · Ctrl: boost · Wheel: speed"
                             ));
                         }
@@ -2940,22 +2954,79 @@ impl SculptLiteApp {
     }
 
     fn status_bar(&mut self, root_ui: &mut egui::Ui) {
-        egui::Panel::bottom("status_bar").show(root_ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(task) = &self.background_task {
-                    ui.spinner();
-                    ui.small(task.progress_text());
-                } else {
-                    ui.small(&self.status);
-                }
-                if let Some(error) = &self.renderer_error {
-                    ui.separator();
-                    ui.colored_label(Color32::LIGHT_RED, format!("Renderer unavailable: {error}"));
-                }
-                if let Some(error) = &self.worker_error {
-                    ui.separator();
-                    ui.colored_label(Color32::LIGHT_RED, error);
-                }
+        egui::Panel::bottom("status_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(20.0);
+                    if let Some(error) = &self.renderer_error {
+                        ui::error_pill(ui, &format!("Renderer unavailable: {error}"));
+                    }
+                    if let Some(error) = &self.worker_error {
+                        ui::error_pill(ui, error);
+                    }
+                    let status = if let Some(task) = &self.background_task {
+                        ui.add(egui::Spinner::new().size(12.0).color(theme::TEXT_SECONDARY));
+                        task.progress_text()
+                    } else {
+                        self.status.clone()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(status)
+                                .size(11.5)
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+    }
+
+    /// The start card, shown in the viewport until a mesh is open.
+    fn start_card(&mut self, ui: &mut egui::Ui, area: Rect, context: &egui::Context) {
+        let loading = self
+            .background_task
+            .as_ref()
+            .map(BackgroundTask::progress_text);
+        let size = Vec2::new(
+            456.0_f32.min(area.width() - 32.0),
+            if loading.is_some() { 170.0 } else { 224.0 },
+        );
+        let card = Align2::CENTER_CENTER.align_size_within_rect(size, area);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+            ui::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui::brand_mark(ui, &self.logo, Vec2::splat(48.0), 48.0);
+                    ui.add_space(10.0);
+                    if let Some(progress) = loading {
+                        ui.label(RichText::new("Loading…").size(16.0));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(progress).size(12.0).color(theme::MUTED));
+                        return;
+                    }
+                    ui.label(RichText::new("Import an STL mesh").size(17.0));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Choose a file, or drop one anywhere in this window")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(14.0);
+                    if Button::new("Choose STL…", Kind::Primary)
+                        .icon(Icon::FolderOpen)
+                        .enabled(self.file_dialog.is_none())
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.request_action(PendingAction::OpenDialog, context);
+                    }
+                });
             });
         });
     }
@@ -2963,7 +3034,7 @@ impl SculptLiteApp {
     fn viewport(&mut self, root_ui: &mut egui::Ui, context: &egui::Context) {
         self.begin_frame_render_batch();
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(25, 27, 31)))
+            .frame(egui::Frame::NONE.fill(theme::WELL))
             .show(root_ui, |ui| {
                 let has_mesh = self
                     .document
@@ -2976,32 +3047,7 @@ impl SculptLiteApp {
                 }
 
                 if self.document.is_none() {
-                    ui.painter().text(
-                        rect.center() - Vec2::new(0.0, 18.0),
-                        Align2::CENTER_CENTER,
-                        "Import an STL mesh",
-                        egui::FontId::proportional(24.0),
-                        Color32::from_gray(210),
-                    );
-                    let button_rect = Rect::from_center_size(
-                        rect.center() + Vec2::new(0.0, 24.0),
-                        Vec2::new(130.0, 34.0),
-                    );
-                    if ui
-                        .put(
-                            button_rect,
-                            egui::Button::new("Choose STL…").sense(
-                                if self.background_task.is_none() && self.file_dialog.is_none() {
-                                    Sense::click()
-                                } else {
-                                    Sense::hover()
-                                },
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.request_action(PendingAction::OpenDialog, context);
-                    }
+                    self.start_card(ui, rect, context);
                     return;
                 }
 
@@ -3104,64 +3150,56 @@ impl SculptLiteApp {
                     renderer.update_camera(camera_frame);
                     renderer.paint(ui, rect, cursor, self.wireframe);
                 } else {
-                    ui.painter()
-                        .rect_filled(rect, 0.0, Color32::from_rgb(20, 22, 25));
+                    ui.painter().rect_filled(rect, 0.0, theme::WELL);
                 }
 
+                let mut quick_controls_rect = Rect::NOTHING;
                 if self.show_quick_controls && has_mesh {
                     let mode = self.camera.mode();
                     let (sculpt_controls, view_controls) =
                         quick_controls_copy(mode, self.camera.fly_movement_mode());
                     let view_label = match mode {
-                        CameraMode::Orbit => "ORBIT",
-                        CameraMode::Fly => "FLY",
+                        CameraMode::Orbit => "Orbit",
+                        CameraMode::Fly => "Fly",
                     };
-                    let overlay_width = (rect.width() - 24.0).clamp(240.0, 720.0);
+                    // Both side gaps, and the margin and border of the overlay itself.
+                    let overlay_width = (rect.width() - 24.0 - 22.0).clamp(218.0, 698.0);
                     let mut dismiss = false;
-                    egui::Area::new(egui::Id::new("quick_controls_overlay"))
+                    quick_controls_rect = egui::Area::new(egui::Id::new("quick_controls_overlay"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(rect.min + Vec2::splat(12.0))
                         .constrain_to(rect)
                         .default_width(overlay_width)
                         .show(context, |ui| {
-                            egui::Frame::NONE
-                                .fill(Color32::from_black_alpha(210))
-                                .corner_radius(6)
-                                .inner_margin(10)
-                                .show(ui, |ui| {
-                                    ui.set_width(overlay_width);
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("CONTROLS").strong());
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                dismiss = ui
-                                                    .small_button("×")
-                                                    .on_hover_text("Hide controls")
-                                                    .clicked();
-                                            },
-                                        );
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new("SCULPT")
-                                                .small()
-                                                .strong()
-                                                .color(Color32::from_rgb(120, 200, 235)),
-                                        );
-                                        ui.small(sculpt_controls);
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(view_label)
-                                                .small()
-                                                .strong()
-                                                .color(Color32::from_rgb(255, 198, 92)),
-                                        );
-                                        ui.small(view_controls);
+                            ui::overlay_frame().show(ui, |ui| {
+                                ui.set_width(overlay_width);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.spacing_mut().interact_size.y = 16.0;
+                                ui.horizontal(|ui| {
+                                    ui::section_label(ui, "Controls");
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        dismiss = ui::icon_button(
+                                            ui,
+                                            Icon::Close,
+                                            "Hide controls",
+                                            true,
+                                            "Hide controls",
+                                        )
+                                        .clicked();
                                     });
                                 });
-                        });
+                                for (label, controls) in
+                                    [("Sculpt", sculpt_controls), (view_label, view_controls)]
+                                {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(label).size(11.5));
+                                        ui::field_label(ui, controls);
+                                    });
+                                }
+                            });
+                        })
+                        .response
+                        .rect;
                     if dismiss {
                         self.show_quick_controls = false;
                     }
@@ -3173,7 +3211,7 @@ impl SculptLiteApp {
                         active_tool_text(self.tool, self.brush.invert, modifiers),
                     ),
                     CameraMode::Fly if self.fly_captured => (
-                        Color32::from_rgb(255, 198, 92),
+                        theme::WARNING,
                         format!(
                             "Fly · active · {:.3} radii/s · Esc to release",
                             self.camera.fly_speed()
@@ -3188,21 +3226,13 @@ impl SculptLiteApp {
                         ),
                     ),
                 };
-                let badge_galley = ui.painter().layout_no_wrap(
+                ui::overlay_chip(
+                    ui.painter(),
+                    rect.right_top() + Vec2::new(-12.0, 12.0),
                     badge_text,
-                    egui::FontId::proportional(14.0),
                     badge_color,
+                    quick_controls_rect,
                 );
-                let badge_padding = Vec2::new(10.0, 6.0);
-                let badge_size = badge_galley.size() + badge_padding * 2.0;
-                let badge_rect = Rect::from_min_size(
-                    Pos2::new(rect.right() - badge_size.x - 12.0, rect.top() + 12.0),
-                    badge_size,
-                );
-                ui.painter()
-                    .rect_filled(badge_rect, 5.0, Color32::from_black_alpha(190));
-                ui.painter()
-                    .galley(badge_rect.min + badge_padding, badge_galley, badge_color);
 
                 let (primary_press, primary_down, primary_released) = context.input(|input| {
                     let primary_press = input.events.iter().find_map(|event| match event {
@@ -3553,28 +3583,33 @@ impl SculptLiteApp {
         let Some(pending) = self.pending_action.clone() else {
             return;
         };
-        let response = egui::Modal::new(egui::Id::new("unsaved_sculpt")).show(context, |ui| {
-            ui.heading("Unsaved sculpt");
-            ui.label("The current sculpt has changes that have not been exported.");
-            ui.label("Export it before continuing?");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Export As…").clicked()
-                    && self.export_as(Some(pending.clone()), context)
-                {
+        let response = ui::modal(
+            context,
+            "Unsaved sculpt",
+            440.0,
+            &[
+                ("Cancel", Kind::Secondary),
+                ("Discard changes", Kind::Danger),
+                ("Export As…", Kind::Primary),
+            ],
+            |ui| {
+                ui.label("The current sculpt has changes that have not been exported.");
+                ui.label("Export it before continuing?");
+            },
+        );
+        match response.clicked {
+            Some(2) => {
+                if self.export_as(Some(pending), context) {
                     self.pending_action = None;
                 }
-                if ui.button("Discard changes").clicked() {
-                    self.pending_action = None;
-                    self.perform_action(pending.clone(), context);
-                }
-                if ui.button("Cancel").clicked() {
-                    self.pending_action = None;
-                }
-            });
-        });
-        if response.should_close() {
-            self.pending_action = None;
+            }
+            Some(1) => {
+                self.pending_action = None;
+                self.perform_action(pending, context);
+            }
+            Some(_) => self.pending_action = None,
+            None if response.dismissed => self.pending_action = None,
+            None => {}
         }
     }
 
@@ -3582,14 +3617,16 @@ impl SculptLiteApp {
         let Some(message) = self.error.clone() else {
             return;
         };
-        let response = egui::Modal::new(egui::Id::new("sculpt_lite_error")).show(context, |ui| {
-            ui.heading("SculptLite error");
-            ui.label(message);
-            if ui.button("Close").clicked() {
-                self.error = None;
-            }
-        });
-        if response.should_close() {
+        let response = ui::modal(
+            context,
+            "SculptLite error",
+            440.0,
+            &[("Close", Kind::Primary)],
+            |ui| {
+                ui.label(message);
+            },
+        );
+        if response.clicked.is_some() || response.dismissed {
             self.error = None;
         }
     }
@@ -3604,13 +3641,7 @@ impl SculptLiteApp {
             }
             None => return,
         };
-        egui::Modal::new(egui::Id::new("file_dialog")).show(context, |ui| {
-            ui.heading(heading);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(message);
-            });
-        });
+        ui::waiting_modal(context, heading, message);
     }
 }
 
@@ -3690,6 +3721,7 @@ impl eframe::App for SculptLiteApp {
         } else {
             self.unsaved_prompt(&context);
         }
+        ui::drop_overlay(&context, "Drop an STL to import");
 
         if let Some(sampler) = &self.stroke_sampler {
             if sampler.has_pending_path() {
@@ -4547,3 +4579,6 @@ mod tests {
         assert_eq!(bounds.maximum.x, 2.0);
     }
 }
+
+#[cfg(test)]
+mod ui_tests;

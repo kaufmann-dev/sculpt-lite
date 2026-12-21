@@ -36,6 +36,7 @@ winresource = { version = "0.1", default-features = false }
 wgpu = { version = "29", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
+egui_kittest = { version = "0.35", default-features = false, features = ["eframe", "wgpu"] }
 tempfile = "3"
 
 [profile.release]
@@ -57,6 +58,8 @@ icons = ["assets/sculpt-lite.png", "assets/sculpt-lite.ico", "assets/sculpt-lite
 out-dir = "dist"
 resources = [
     { src = "packaging/third-party-licenses.txt", target = "third-party-licenses.txt" },
+    { src = "assets/fonts/Inter-OFL.txt", target = "Inter-OFL.txt" },
+    { src = "assets/fonts/JetBrainsMono-OFL.txt", target = "JetBrainsMono-OFL.txt" },
 ]
 
 [package.metadata.packager.macos]
@@ -84,6 +87,7 @@ assets = [
     { source = "packaging/sculpt-lite.desktop", dest = "/usr/share/applications/sculpt-lite.desktop", mode = "644" },
     { source = "assets/sculpt-lite.png", dest = "/usr/share/icons/hicolor/512x512/apps/sculpt-lite.png", mode = "644" },
     { source = "packaging/third-party-licenses.txt", dest = "/usr/share/doc/sculpt-lite/third-party-licenses.txt", mode = "644", doc = true },
+    { source = "assets/fonts/*-OFL.txt", dest = "/usr/share/doc/sculpt-lite/", mode = "644", doc = true },
 ]
 
 [package.metadata.generate-rpm.requires]

@@ -168,7 +168,7 @@ impl ViewportRenderer {
     /// Paints a clipped studio viewport and an optional screen-space brush ring.
     pub fn paint(&self, ui: &Ui, rect: Rect, brush_cursor: Option<BrushCursor>, wireframe: bool) {
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(30, 34, 41));
+        painter.rect_filled(rect, 0.0, crate::theme::WELL);
         painter.add(self.paint_callback(rect, wireframe));
 
         if let Some(cursor) = brush_cursor.filter(|cursor| {
