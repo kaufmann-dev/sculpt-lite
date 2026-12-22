@@ -304,10 +304,16 @@ impl SculptEngine {
         self.active.is_some()
     }
 
-    /// Resets per-document state after importing or replacing a mesh.
-    pub fn reset_for_mesh(&mut self, mesh: &Mesh) {
-        self.active = None;
+    /// Resets the state for a newly opened object and puts its symmetry planes in its center.
+    pub fn reset_for_document(&mut self, mesh: &Mesh) {
+        self.reset_for_mesh();
         self.symmetry_center = Some(mesh.center().unwrap_or(Vec3::ZERO));
+    }
+
+    /// Resets the state that belongs to the replaced mesh of an object. The symmetry planes stay,
+    /// because sculpting has usually moved the center.
+    pub fn reset_for_mesh(&mut self) {
+        self.active = None;
         self.traversal = VertexTraversalScratch::default();
         self.source_positions = HashMap::new();
         self.updated_vertices = Vec::new();
@@ -1827,6 +1833,18 @@ mod tests {
         ));
         assert!(mesh.positions[5].z > 0.0);
         assert_eq!(mesh.positions[3].z, mesh.positions[5].z);
+    }
+
+    #[test]
+    fn replacing_the_mesh_of_an_object_keeps_its_symmetry_plane() {
+        let mut mesh = grid();
+        let mut engine = SculptEngine::default();
+        engine.reset_for_document(&mesh);
+        mesh.positions[5].x = 3.0;
+        engine.reset_for_mesh();
+        assert_eq!(engine.symmetry_center, Some(Vec3::ZERO));
+        engine.reset_for_document(&mesh);
+        assert_eq!(engine.symmetry_center, Some(Vec3::X));
     }
 
     #[test]

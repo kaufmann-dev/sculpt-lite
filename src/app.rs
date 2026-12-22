@@ -1450,7 +1450,7 @@ impl SculptLiteApp {
             .unwrap_or((Vec3::splat(-1.0), Vec3::ONE));
         self.camera.fit(minimum, maximum);
         self.history.clear();
-        self.sculpt.reset_for_mesh(&mesh);
+        self.sculpt.reset_for_document(&mesh);
         if let (Some(renderer), Some(upload)) = (&self.renderer, upload) {
             renderer.install_prepared_mesh(upload);
         }
@@ -1484,7 +1484,7 @@ impl SculptLiteApp {
         dirty: bool,
     ) {
         let bounds = MeshBounds::from_mesh(&mesh);
-        self.sculpt.reset_for_mesh(&mesh);
+        self.sculpt.reset_for_mesh();
         if let (Some(renderer), Some(upload)) = (&self.renderer, upload) {
             renderer.install_prepared_mesh(upload);
         }
