@@ -1,7 +1,6 @@
 use std::ffi::OsString;
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,70 +10,6 @@ use thiserror::Error;
 use crate::mesh::{CleanupReport, Mesh, MeshError, TriangleSoupBuilder};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ImportReport {
-    pub source_triangles: usize,
-    pub source_vertices: usize,
-    pub unique_vertices: usize,
-    pub output_triangles: usize,
-    pub welded_vertices: usize,
-    pub removed_invalid_faces: usize,
-    pub removed_degenerate_faces: usize,
-    pub removed_duplicate_faces: usize,
-    pub flipped_faces: usize,
-    pub boundary_edges: usize,
-    pub boundary_vertices: usize,
-    pub non_manifold_edges: usize,
-    pub non_manifold_vertices: usize,
-}
-
-impl ImportReport {
-    pub fn has_topology_warnings(self) -> bool {
-        self.boundary_edges != 0 || self.non_manifold_edges != 0
-    }
-}
-
-impl fmt::Display for ImportReport {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} triangles, {} unique vertices ({} welded); {} boundary edges, {} non-manifold edges",
-            self.output_triangles,
-            self.unique_vertices,
-            self.welded_vertices,
-            self.boundary_edges,
-            self.non_manifold_edges
-        )?;
-        let removed = self.removed_invalid_faces
-            + self.removed_degenerate_faces
-            + self.removed_duplicate_faces;
-        if removed != 0 {
-            write!(formatter, "; {removed} unusable faces removed")?;
-        }
-        Ok(())
-    }
-}
-
-impl From<CleanupReport> for ImportReport {
-    fn from(report: CleanupReport) -> Self {
-        Self {
-            source_triangles: report.input_triangles,
-            source_vertices: report.input_vertices,
-            unique_vertices: report.output_vertices,
-            output_triangles: report.output_triangles,
-            welded_vertices: report.welded_vertices,
-            removed_invalid_faces: report.removed_invalid_faces,
-            removed_degenerate_faces: report.removed_degenerate_faces,
-            removed_duplicate_faces: report.removed_duplicate_faces,
-            flipped_faces: report.flipped_faces,
-            boundary_edges: report.boundary_edges,
-            boundary_vertices: report.boundary_vertices,
-            non_manifold_edges: report.non_manifold_edges,
-            non_manifold_vertices: report.non_manifold_vertices,
-        }
-    }
-}
 
 #[derive(Debug, Error)]
 pub enum StlError {
@@ -92,36 +27,141 @@ pub enum StlError {
     },
     #[error("invalid mesh geometry: {0}")]
     InvalidMesh(#[from] MeshError),
+    #[error("`{0}` contains no usable triangles")]
+    NoTriangles(PathBuf),
     #[error("cannot export more than {} triangles to binary STL", u32::MAX)]
     TooManyTriangles,
     #[error("STL export path must include a file name: `{0}`")]
     MissingFileName(PathBuf),
 }
 
+/// The 80-byte header and the triangle count that start a binary STL.
+const BINARY_PREFIX_LEN: usize = 84;
+const BINARY_TRIANGLE_LEN: usize = 50;
+
 /// Reads either binary or ASCII STL, preserving every finite coordinate exactly as `f32`.
 ///
-/// STL is triangle soup. Equal coordinate bit patterns are welded, bad faces are discarded, and
-/// manifold-connected faces are consistently oriented by [`Mesh::from_triangle_soup`].
-pub fn load_stl(path: &Path) -> Result<(Mesh, ImportReport), StlError> {
-    let file = File::open(path).map_err(|source| StlError::Read {
+/// STL is triangle soup. Equal coordinates are welded, bad faces are discarded, and
+/// manifold-connected faces are consistently oriented by [`TriangleSoupBuilder`].
+pub fn load_stl(path: &Path) -> Result<(Mesh, CleanupReport), StlError> {
+    let read_error = |source| StlError::Read {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let file = File::open(path).map_err(read_error)?;
+    let file_len = file.metadata().map_err(read_error)?.len();
     let mut reader = BufReader::new(file);
-    let stl_reader = stl_io::create_stl_reader(&mut reader).map_err(|source| StlError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut mesh_builder = TriangleSoupBuilder::new();
-    for triangle in stl_reader {
-        let triangle = triangle.map_err(|source| StlError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        mesh_builder.push_triangle(triangle.vertices.map(|vertex| Vec3::from_array(vertex.0)))?;
+    let mut prefix = Vec::with_capacity(BINARY_PREFIX_LEN);
+    reader
+        .by_ref()
+        .take(BINARY_PREFIX_LEN as u64)
+        .read_to_end(&mut prefix)
+        .map_err(read_error)?;
+
+    let mut mesh_builder = TriangleSoupBuilder::default();
+    if is_ascii(&prefix, file_len) {
+        read_ascii(prefix.chain(reader), &mut mesh_builder)
+    } else {
+        read_binary(&prefix, reader, &mut mesh_builder)
     }
-    let (mesh, cleanup) = mesh_builder.finish();
-    Ok((mesh, cleanup.into()))
+    .map_err(read_error)?;
+    let (mesh, cleanup) = mesh_builder.finish()?;
+    if mesh.triangles.is_empty() {
+        return Err(StlError::NoTriangles(path.to_path_buf()));
+    }
+    Ok((mesh, cleanup))
+}
+
+fn binary_triangle_count(prefix: &[u8]) -> Option<u32> {
+    let count = prefix.get(BINARY_PREFIX_LEN - 4..BINARY_PREFIX_LEN)?;
+    Some(u32::from_le_bytes(count.try_into().ok()?))
+}
+
+/// Many programs also start binary files with `solid`, so the size and the bytes decide.
+fn is_ascii(prefix: &[u8], file_len: u64) -> bool {
+    let has_binary_size = binary_triangle_count(prefix).is_some_and(|count| {
+        file_len == BINARY_PREFIX_LEN as u64 + u64::from(count) * BINARY_TRIANGLE_LEN as u64
+    });
+    let text = prefix.trim_ascii_start();
+    !has_binary_size
+        && !prefix.contains(&0)
+        && text
+            .get(..5)
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"solid"))
+}
+
+/// Reads the vertices of every solid in the file. Names and normals are not needed.
+fn read_ascii(reader: impl BufRead, builder: &mut TriangleSoupBuilder) -> io::Result<()> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let mut corners = Vec::with_capacity(3);
+    for (index, line) in reader.split(b'\n').enumerate() {
+        let line = line?;
+        // Names may use any encoding.
+        let line = String::from_utf8_lossy(&line);
+        let mut words = line.split_ascii_whitespace();
+        let Some(keyword) = words.next() else {
+            continue;
+        };
+        if keyword.eq_ignore_ascii_case("vertex") {
+            let mut position = Vec3::ZERO;
+            for axis in 0..3 {
+                position[axis] = words
+                    .next()
+                    .and_then(|word| word.parse().ok())
+                    .ok_or_else(|| invalid(format!("line {} is not a vertex", index + 1)))?;
+            }
+            corners.push(position);
+        } else if keyword.eq_ignore_ascii_case("endfacet") {
+            let triangle = corners.as_slice().try_into().map_err(|_| {
+                invalid(format!(
+                    "the facet that ends in line {} does not have three vertices",
+                    index + 1
+                ))
+            })?;
+            builder.push_triangle(triangle);
+            corners.clear();
+        }
+    }
+    if corners.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid("the file ends within a facet".to_owned()))
+    }
+}
+
+fn read_binary(
+    prefix: &[u8],
+    mut reader: impl Read,
+    builder: &mut TriangleSoupBuilder,
+) -> io::Result<()> {
+    let count = binary_triangle_count(prefix)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "this is not an STL file"))?;
+    let mut record = [0_u8; BINARY_TRIANGLE_LEN];
+    for index in 0..count {
+        reader.read_exact(&mut record).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("the file ends after {index} of {count} triangles"),
+                )
+            } else {
+                error
+            }
+        })?;
+        // The normal comes before the corners and the attribute bytes after them.
+        builder.push_triangle([12, 24, 36].map(|corner| {
+            Vec3::from_array([0, 4, 8].map(|axis| {
+                let start = corner + axis;
+                f32::from_le_bytes([
+                    record[start],
+                    record[start + 1],
+                    record[start + 2],
+                    record[start + 3],
+                ])
+            }))
+        }));
+    }
+    Ok(())
 }
 
 /// Atomically writes a binary STL with normals recomputed from the current face winding.
@@ -242,9 +282,7 @@ mod tests {
             mesh.bounds(),
             Some((Vec3::new(-12.5, 3.25, 100.0), Vec3::new(7.75, 9.5, 100.0)))
         );
-        assert_eq!(report.source_triangles, 1);
-        assert_eq!(report.source_vertices, 3);
-        assert_eq!(report.unique_vertices, 3);
+        assert_eq!(report.output_vertices, 3);
         assert_eq!(report.boundary_edges, 3);
         assert!(report.has_topology_warnings());
     }
@@ -320,20 +358,114 @@ mod tests {
     }
 
     #[test]
-    fn import_report_display_surfaces_topology_and_cleanup() {
-        let report = ImportReport {
+    fn cleanup_report_display_surfaces_topology_and_cleanup() {
+        let report = CleanupReport {
             output_triangles: 12,
-            unique_vertices: 8,
-            welded_vertices: 28,
+            output_vertices: 8,
             boundary_edges: 3,
             non_manifold_edges: 1,
             removed_degenerate_faces: 2,
-            ..ImportReport::default()
+            ..CleanupReport::default()
         };
         let display = report.to_string();
         assert!(display.contains("12 triangles"));
         assert!(display.contains("3 boundary edges"));
         assert!(display.contains("1 non-manifold edges"));
         assert!(display.contains("2 unusable faces removed"));
+    }
+
+    const FACET: &str = "facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\n\
+                         vertex 0 1 0\nendloop\nendfacet\n";
+
+    fn load_bytes(bytes: &[u8]) -> Result<(Mesh, CleanupReport), StlError> {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("input.stl");
+        fs::write(&path, bytes).unwrap();
+        load_stl(&path)
+    }
+
+    fn binary(header: &[u8], triangles: &[[[f32; 3]; 3]]) -> Vec<u8> {
+        let mut bytes = vec![b' '; 80];
+        bytes[..header.len()].copy_from_slice(header);
+        bytes.extend((triangles.len() as u32).to_le_bytes());
+        for triangle in triangles {
+            bytes.extend([0; 12]);
+            bytes.extend(triangle.as_flattened().iter().flat_map(|c| c.to_le_bytes()));
+            bytes.extend([0; 2]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn binary_files_whose_header_starts_with_solid_are_not_read_as_text() {
+        let triangle = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut bytes = binary(b"solid part", &[triangle]);
+        assert_eq!(load_bytes(&bytes).unwrap().0.triangles.len(), 1);
+        bytes.extend(b"trailing data");
+        assert_eq!(load_bytes(&bytes).unwrap().0.triangles.len(), 1);
+    }
+
+    #[test]
+    fn ascii_variants_are_read_completely() {
+        let second = FACET
+            .replace("vertex 0", "vertex 5")
+            .replace("vertex 1", "vertex 6");
+        let named = format!("solid a\n{FACET}endsolid a\n");
+        for (bytes, triangles) in [
+            (format!("solid\n{FACET}endsolid\n").into_bytes(), 1),
+            (
+                format!("{named}solid b\n{second}endsolid b\n").into_bytes(),
+                2,
+            ),
+            (named.to_uppercase().into_bytes(), 1),
+            (named.replace("0 0 1", "nan nan nan").into_bytes(), 1),
+            ([b"solid M\xfcller\n", FACET.as_bytes()].concat(), 1),
+        ] {
+            let (mesh, _) = load_bytes(&bytes).unwrap();
+            assert_eq!(
+                mesh.triangles.len(),
+                triangles,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn files_without_usable_triangles_or_with_missing_data_are_rejected() {
+        for bytes in [
+            binary(b"", &[]),
+            binary(b"", &[[[1.0; 3]; 3]]),
+            b"solid empty\nendsolid empty\n".to_vec(),
+        ] {
+            assert!(matches!(load_bytes(&bytes), Err(StlError::NoTriangles(_))));
+        }
+        let complete = binary(b"", &[[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]);
+        let text = format!("solid a\n{FACET}");
+        for bytes in [
+            &complete[..complete.len() - 3],
+            &text.as_bytes()[..text.len() - 20],
+        ] {
+            assert!(matches!(load_bytes(bytes), Err(StlError::Read { .. })));
+        }
+    }
+
+    #[test]
+    fn unusable_faces_leave_no_stray_vertices_and_signed_zeros_weld() {
+        let (mesh, report) = load_bytes(&binary(
+            b"",
+            &[
+                [[8.0, 8.0, 0.0], [9.0, 8.0, 0.0], [8.0, 9.0, 0.0]],
+                [[9.0, 8.0, -0.0], [9.0, 9.0, -0.0], [8.0, 9.0, -0.0]],
+                [[0.0; 3]; 3],
+                [[f32::NAN; 3]; 3],
+            ],
+        ))
+        .unwrap();
+        assert_eq!(mesh.positions.len(), 4);
+        assert_eq!(mesh.bounds().unwrap().0, Vec3::new(8.0, 8.0, 0.0));
+        assert_eq!(report.boundary_edges, 4);
+        assert_eq!(report.removed_degenerate_faces, 1);
+        assert_eq!(report.removed_invalid_faces, 1);
     }
 }

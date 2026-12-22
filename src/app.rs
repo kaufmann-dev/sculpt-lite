@@ -21,12 +21,12 @@ use crate::{
         History, HistoryAction, HistoryDirection, HistoryEntry, LocalEdit, MaskChange,
         MeshSnapshot, PendingMeshReplacement,
     },
-    mesh::{Mesh, RayHit},
+    mesh::{CleanupReport, Mesh, RayHit},
     renderer::{BrushCursor, MeshGpuPreparer, PreparedMeshUpload, ViewportRenderer},
     sculpt::{
         Accumulation, BrushSample, BrushSettings, DabKind, SculptEngine, SculptTool, SymmetryAxis,
     },
-    stl::{ImportReport, load_stl, save_stl_atomic},
+    stl::{load_stl, save_stl_atomic},
     stroke::{MAX_DABS_PER_FRAME, StrokeSampler},
     theme,
     ui::{self, Button, Icon, Kind},
@@ -880,7 +880,7 @@ enum WorkerJob {
 type ImportResult = Result<
     (
         Box<Mesh>,
-        ImportReport,
+        CleanupReport,
         Option<Box<PreparedMeshUpload>>,
         Option<String>,
         Option<MeshBounds>,
@@ -1439,7 +1439,7 @@ impl SculptLiteApp {
         &mut self,
         path: PathBuf,
         mesh: Mesh,
-        report: ImportReport,
+        report: CleanupReport,
         upload: Option<PreparedMeshUpload>,
         remesh_disabled_reason: Option<String>,
         remesh_bounds: Option<MeshBounds>,
@@ -1455,7 +1455,9 @@ impl SculptLiteApp {
             renderer.install_prepared_mesh(upload);
         }
         self.status = if report.has_topology_warnings() {
-            format!("Loaded {} with topology warnings", path.display())
+            format!("Loaded {} with topology warnings: {report}", path.display())
+        } else if report.removed_faces() != 0 {
+            format!("Loaded {}: {report}", path.display())
         } else {
             format!("Loaded {}", path.display())
         };

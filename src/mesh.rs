@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, fmt};
 
 use glam::Vec3;
 use hashbrown::{HashMap, HashSet};
@@ -39,19 +39,41 @@ pub enum MeshError {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CleanupReport {
-    pub input_vertices: usize,
-    pub input_triangles: usize,
-    pub welded_vertices: usize,
     pub removed_invalid_faces: usize,
     pub removed_degenerate_faces: usize,
     pub removed_duplicate_faces: usize,
-    pub flipped_faces: usize,
     pub output_vertices: usize,
     pub output_triangles: usize,
     pub boundary_edges: usize,
-    pub boundary_vertices: usize,
     pub non_manifold_edges: usize,
-    pub non_manifold_vertices: usize,
+}
+
+impl CleanupReport {
+    pub fn has_topology_warnings(self) -> bool {
+        self.boundary_edges != 0 || self.non_manifold_edges != 0
+    }
+
+    pub fn removed_faces(self) -> usize {
+        self.removed_invalid_faces + self.removed_degenerate_faces + self.removed_duplicate_faces
+    }
+}
+
+impl fmt::Display for CleanupReport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} triangles, {} vertices; {} boundary edges, {} non-manifold edges",
+            self.output_triangles,
+            self.output_vertices,
+            self.boundary_edges,
+            self.non_manifold_edges
+        )?;
+        let removed = self.removed_faces();
+        if removed != 0 {
+            write!(formatter, "; {removed} unusable faces removed")?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,13 +212,6 @@ impl MeshTopology {
             .count()
     }
 
-    pub fn boundary_vertex_count(&self) -> usize {
-        self.boundary_vertices
-            .iter()
-            .filter(|&&value| value)
-            .count()
-    }
-
     pub fn non_manifold_vertex_count(&self) -> usize {
         self.non_manifold_vertices
             .iter()
@@ -325,68 +340,45 @@ pub(crate) struct TriangleSoupBuilder {
     positions: Vec<Vec3>,
     triangles: Vec<[u32; 3]>,
     vertices: HashMap<[u32; 3], u32>,
-    input_vertices: usize,
-    input_triangles: usize,
+    invalid_faces: usize,
+    degenerate_faces: usize,
 }
 
 impl TriangleSoupBuilder {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    #[cfg(test)]
-    fn with_triangle_capacity(triangle_count: usize) -> Self {
-        Self {
-            positions: Vec::with_capacity(triangle_count.saturating_mul(3)),
-            triangles: Vec::with_capacity(triangle_count),
-            vertices: HashMap::new(),
-            input_vertices: 0,
-            input_triangles: 0,
+    /// Adds a triangle and welds its corners. Unusable triangles are only counted, so that their
+    /// corners do not stay behind as stray vertices that distort the bounds.
+    pub(crate) fn push_triangle(&mut self, triangle: [Vec3; 3]) {
+        if !triangle.iter().all(|position| position.is_finite()) {
+            self.invalid_faces += 1;
+            return;
         }
-    }
-
-    pub(crate) fn push_triangle(&mut self, triangle: [Vec3; 3]) -> Result<(), MeshError> {
-        if self.input_vertices > u32::MAX as usize - 3 {
-            return Err(MeshError::TooManyVertices);
+        if !positions_form_valid_triangle(triangle) {
+            self.degenerate_faces += 1;
+            return;
         }
-
-        let mut indices = [0_u32; 3];
-        for (corner, position) in triangle.into_iter().enumerate() {
-            if !position.is_finite() {
-                return Err(MeshError::NonFiniteVertex {
-                    index: self.input_vertices + corner,
-                });
-            }
-            let bits = [
-                position.x.to_bits(),
-                position.y.to_bits(),
-                position.z.to_bits(),
-            ];
-            indices[corner] = if let Some(&index) = self.vertices.get(&bits) {
-                index
-            } else {
-                let index =
-                    u32::try_from(self.positions.len()).map_err(|_| MeshError::TooManyVertices)?;
-                self.vertices.insert(bits, index);
+        let indices = triangle.map(|position| {
+            // Adding zero turns -0.0 into 0.0, which is the same coordinate with other bits.
+            let bits = (position + Vec3::ZERO).to_array().map(f32::to_bits);
+            *self.vertices.entry(bits).or_insert_with(|| {
                 self.positions.push(position);
-                index
-            };
-        }
+                (self.positions.len() - 1) as u32
+            })
+        });
         self.triangles.push(indices);
-        self.input_triangles += 1;
-        self.input_vertices += 3;
-        Ok(())
     }
 
-    pub(crate) fn finish(self) -> (Mesh, CleanupReport) {
+    pub(crate) fn finish(self) -> Result<(Mesh, CleanupReport), MeshError> {
         let Self {
             positions,
             triangles,
             vertices,
-            input_vertices,
-            input_triangles,
+            invalid_faces,
+            degenerate_faces,
         } = self;
         drop(vertices);
+        if positions.len() > u32::MAX as usize {
+            return Err(MeshError::TooManyVertices);
+        }
         let unique_vertices = positions.len();
         let mut mesh = Mesh {
             positions,
@@ -396,10 +388,9 @@ impl TriangleSoupBuilder {
             topology: MeshTopology::default(),
         };
         let mut report = mesh.rebuild();
-        report.input_vertices = input_vertices;
-        report.input_triangles = input_triangles;
-        report.welded_vertices = report.input_vertices.saturating_sub(unique_vertices);
-        (mesh, report)
+        report.removed_invalid_faces += invalid_faces;
+        report.removed_degenerate_faces += degenerate_faces;
+        Ok((mesh, report))
     }
 }
 
@@ -470,18 +461,6 @@ impl Mesh {
         Ok(mesh)
     }
 
-    #[cfg(test)]
-    pub fn from_triangle_soup(soup: &[[Vec3; 3]]) -> Result<(Self, CleanupReport), MeshError> {
-        if soup.len().saturating_mul(3) > u32::MAX as usize {
-            return Err(MeshError::TooManyVertices);
-        }
-        let mut builder = TriangleSoupBuilder::with_triangle_capacity(soup.len());
-        for &triangle in soup {
-            builder.push_triangle(triangle)?;
-        }
-        Ok(builder.finish())
-    }
-
     pub fn validate(&self) -> Result<(), MeshError> {
         validate_positions_and_indices(&self.positions, &self.triangles)?;
         if self.normals.len() != self.positions.len() {
@@ -512,11 +491,7 @@ impl Mesh {
     /// or duplicate vertex sets are removed. Public editing code may therefore mutate the geometry
     /// arrays directly and call `rebuild` before rendering or querying the mesh.
     pub fn rebuild(&mut self) -> CleanupReport {
-        let mut report = CleanupReport {
-            input_vertices: self.positions.len(),
-            input_triangles: self.triangles.len(),
-            ..CleanupReport::default()
-        };
+        let mut report = CleanupReport::default();
         let vertex_count = self.positions.len();
         let mut unique_faces = HashSet::with_capacity(self.triangles.len());
         self.triangles.retain(|triangle| {
@@ -549,16 +524,13 @@ impl Mesh {
             };
         }
         self.topology = MeshTopology::build(&self.positions, &self.triangles);
-        report.flipped_faces =
-            orient_manifold_faces(&mut self.triangles, &self.topology.edge_faces);
+        orient_manifold_faces(&mut self.triangles, &self.topology.edge_faces);
         self.recompute_normals_without_bvh_refit();
 
         report.output_vertices = self.positions.len();
         report.output_triangles = self.triangles.len();
         report.boundary_edges = self.topology.boundary_edge_count();
-        report.boundary_vertices = self.topology.boundary_vertex_count();
         report.non_manifold_edges = self.topology.non_manifold_edge_count();
-        report.non_manifold_vertices = self.topology.non_manifold_vertex_count();
         report
     }
 
@@ -1244,7 +1216,7 @@ fn positions_form_valid_triangle([a, b, c]: [Vec3; 3]) -> bool {
 fn orient_manifold_faces(
     triangles: &mut [[u32; 3]],
     edge_faces: &HashMap<EdgeKey, SmallVec<[u32; 2]>>,
-) -> usize {
+) {
     let mut adjacency = vec![SmallVec::<[(u32, bool); 3]>::new(); triangles.len()];
     for (&(a, b), occurrences) in edge_faces.iter().filter(|(_, faces)| faces.len() == 2) {
         let first_face = occurrences[0];
@@ -1275,14 +1247,11 @@ fn orient_manifold_faces(
         }
     }
 
-    let mut flipped_count = 0;
     for (triangle, flip) in triangles.iter_mut().zip(flips) {
         if flip.unwrap_or(false) {
             triangle.swap(1, 2);
-            flipped_count += 1;
         }
     }
-    flipped_count
 }
 
 fn triangle_edge_direction(triangle: [u32; 3], a: u32, b: u32) -> bool {
@@ -1592,15 +1561,13 @@ mod tests {
     }
 
     #[test]
-    fn triangle_soup_welds_only_exact_bit_patterns() {
-        let soup = [
-            [Vec3::ZERO, Vec3::X, Vec3::Y],
-            [Vec3::ZERO, Vec3::Y, Vec3::Z],
-        ];
-        let (mesh, report) = Mesh::from_triangle_soup(&soup).unwrap();
+    fn triangle_soup_welds_equal_corners() {
+        let mut builder = TriangleSoupBuilder::default();
+        builder.push_triangle([Vec3::ZERO, Vec3::X, Vec3::Y]);
+        builder.push_triangle([Vec3::ZERO, Vec3::Y, Vec3::Z]);
+        let (mesh, _) = builder.finish().unwrap();
         assert_eq!(mesh.positions.len(), 4);
         assert_eq!(mesh.triangles.len(), 2);
-        assert_eq!(report.welded_vertices, 2);
     }
 
     #[test]
@@ -1625,7 +1592,7 @@ mod tests {
     fn topology_reports_boundaries_and_non_manifold_edges() {
         let boundary = square();
         assert_eq!(boundary.topology.boundary_edge_count(), 4);
-        assert_eq!(boundary.topology.boundary_vertex_count(), 4);
+        assert_eq!(boundary.topology.boundary_vertices, [true; 4]);
 
         let non_manifold = Mesh::new(
             vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::NEG_Y, Vec3::Z],
