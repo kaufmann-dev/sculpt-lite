@@ -3743,20 +3743,22 @@ impl eframe::App for SculptLiteApp {
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let context = root_ui.ctx().clone();
-        let dropped_stl = context.input(|input| {
-            input
-                .raw
-                .dropped_files
+        let (dropped_any, dropped_stl) = context.input(|input| {
+            let files = &input.raw.dropped_files;
+            let stl = files
                 .iter()
                 .map(|file| file.path().to_path_buf())
                 .find(|path| {
                     path.extension()
                         .and_then(|extension| extension.to_str())
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("stl"))
-                })
+                });
+            (!files.is_empty(), stl)
         });
         if let Some(path) = dropped_stl {
             self.request_action(PendingAction::Import(path), &context);
+        } else if dropped_any {
+            self.status = "Only STL files can be imported".to_owned();
         }
 
         self.handle_shortcuts(&context);
