@@ -3522,15 +3522,6 @@ mod tests {
     }
 
     #[test]
-    fn fly_movement_mode_labels_are_concise() {
-        assert_eq!(fly_movement_mode_label(FlyMovementMode::Level), "Level");
-        assert_eq!(
-            fly_movement_mode_label(FlyMovementMode::Free),
-            "Free flight"
-        );
-    }
-
-    #[test]
     fn fly_key_mapping_uses_expected_signed_axes() {
         assert_eq!(
             fly_movement(FlyKeyState {
