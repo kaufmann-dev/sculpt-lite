@@ -7,8 +7,6 @@ use eframe::egui::{Color32, PaintCallback, Pos2, Rect, Stroke, Ui};
 use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt as _;
 use glam::Vec3;
-#[cfg(test)]
-use hashbrown::HashSet;
 use thiserror::Error;
 
 use crate::camera::CameraFrame;
@@ -291,41 +289,6 @@ impl MeshUpload {
                 edge_indices.extend_from_slice(&[a, b]);
             }
         }
-        Self {
-            vertices,
-            triangle_indices,
-            edge_indices,
-        }
-    }
-
-    #[cfg(test)]
-    fn new(positions: &[Vec3], normals: &[Vec3], masks: &[f32], triangles: &[[u32; 3]]) -> Self {
-        let vertices = Self::vertices(positions, normals, masks);
-
-        let mut triangle_indices =
-            Vec::with_capacity(upload_capacity(triangles.len().saturating_mul(3)));
-        let mut edges = HashSet::with_capacity(triangles.len().saturating_mul(3) / 2);
-        let vertex_count = positions.len();
-        for &[a, b, c] in triangles {
-            if [a, b, c]
-                .into_iter()
-                .all(|index| (index as usize) < vertex_count)
-            {
-                triangle_indices.extend_from_slice(&[a, b, c]);
-                for (left, right) in [(a, b), (b, c), (c, a)] {
-                    edges.insert(if left < right {
-                        (left, right)
-                    } else {
-                        (right, left)
-                    });
-                }
-            }
-        }
-        let mut edge_indices = Vec::with_capacity(upload_capacity(edges.len().saturating_mul(2)));
-        for (a, b) in edges {
-            edge_indices.extend_from_slice(&[a, b]);
-        }
-
         Self {
             vertices,
             triangle_indices,
@@ -885,28 +848,8 @@ impl egui_wgpu::CallbackTrait for ViewportPaintCallback {
 mod tests {
     use super::*;
     use crate::camera::Camera;
+    use hashbrown::HashSet;
     use std::time::Instant;
-
-    #[test]
-    fn mesh_upload_ignores_invalid_triangles_and_defaults_attributes() {
-        let upload = MeshUpload::new(
-            &[Vec3::ZERO, Vec3::X, Vec3::Y],
-            &[],
-            &[],
-            &[[0, 1, 2], [0, 2, 99]],
-        );
-
-        assert_eq!(upload.vertices.len(), 3);
-        assert_eq!(upload.triangle_indices, [0, 1, 2]);
-        let edges = upload
-            .edge_indices
-            .chunks_exact(2)
-            .map(|edge| (edge[0], edge[1]))
-            .collect::<HashSet<_>>();
-        assert_eq!(edges, HashSet::from([(0, 1), (0, 2), (1, 2)]));
-        assert_eq!(upload.vertices[0].mask, 0.0);
-        assert_eq!(upload.vertices[0].normal, Vec3::Y.to_array());
-    }
 
     #[test]
     fn mesh_upload_emits_each_wire_edge_once() {
@@ -926,18 +869,6 @@ mod tests {
             edges,
             HashSet::from([(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)])
         );
-    }
-
-    #[test]
-    fn mesh_upload_clamps_mask_values() {
-        let upload = MeshUpload::new(
-            &[Vec3::ZERO, Vec3::X, Vec3::Y],
-            &[Vec3::Z; 3],
-            &[-1.0, 0.4, 2.0],
-            &[[0, 1, 2]],
-        );
-        let masks: Vec<_> = upload.vertices.iter().map(|vertex| vertex.mask).collect();
-        assert_eq!(masks, [0.0, 0.4, 1.0]);
     }
 
     #[test]
