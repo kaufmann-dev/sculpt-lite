@@ -31,7 +31,7 @@ use crate::{
     theme,
     ui::{self, Button, Icon, Kind},
     voxel_remesh::{
-        DEFAULT_REMESH_RESOLUTION, MAX_REMESH_RESOLUTION, MIN_REMESH_RESOLUTION, VoxelRemeshOutput,
+        DEFAULT_REMESH_RESOLUTION, MAX_REMESH_RESOLUTION, MIN_REMESH_RESOLUTION,
         VoxelRemeshSettings, source_eligibility, voxel_remesh,
     },
 };
@@ -458,7 +458,6 @@ struct MeshDocument {
     mesh: Option<Mesh>,
     bounds: Option<MeshBounds>,
     remesh_disabled_reason: Option<String>,
-    remesh_bounds: Option<MeshBounds>,
     source_path: PathBuf,
     dirty: bool,
 }
@@ -494,30 +493,6 @@ impl MeshBounds {
         Some(bounds)
     }
 
-    fn from_referenced_mesh(mesh: &Mesh) -> Option<Self> {
-        let first_vertex = mesh.triangles.iter().flatten().copied().find(|&vertex| {
-            mesh.positions
-                .get(vertex as usize)
-                .is_some_and(|position| position.is_finite())
-        })?;
-        let first = mesh.positions[first_vertex as usize];
-        let mut bounds = Self {
-            minimum: first,
-            maximum: first,
-            minimum_vertices: [first_vertex; 3],
-            maximum_vertices: [first_vertex; 3],
-            exact: true,
-        };
-        for &vertex in mesh.triangles.iter().flatten() {
-            if let Some(&position) = mesh.positions.get(vertex as usize)
-                && position.is_finite()
-            {
-                bounds.include(vertex, position);
-            }
-        }
-        Some(bounds)
-    }
-
     fn include(&mut self, vertex: u32, position: Vec3) {
         for axis in 0..3 {
             if position[axis] < self.minimum[axis] {
@@ -532,24 +507,6 @@ impl MeshBounds {
     }
 
     fn update(&mut self, mesh: &Mesh, changed_vertices: &[u32]) {
-        self.update_where(mesh, changed_vertices, |_| true);
-    }
-
-    fn update_referenced(&mut self, mesh: &Mesh, changed_vertices: &[u32]) {
-        self.update_where(mesh, changed_vertices, |vertex| {
-            mesh.topology
-                .vertex_triangles
-                .get(vertex as usize)
-                .is_some_and(|triangles| !triangles.is_empty())
-        });
-    }
-
-    fn update_where(
-        &mut self,
-        mesh: &Mesh,
-        changed_vertices: &[u32],
-        include: impl Fn(u32) -> bool,
-    ) {
         if self
             .minimum_vertices
             .iter()
@@ -558,31 +515,24 @@ impl MeshBounds {
         {
             self.exact = false;
         }
-        let invalidated = changed_vertices
-            .iter()
-            .copied()
-            .filter(|&vertex| include(vertex))
-            .any(|vertex| {
-                let Some(&position) = mesh.positions.get(vertex as usize) else {
-                    return self.minimum_vertices.contains(&vertex)
-                        || self.maximum_vertices.contains(&vertex);
-                };
-                if !position.is_finite() {
-                    return true;
-                }
-                (0..3).any(|axis| {
-                    (self.minimum_vertices[axis] == vertex && position[axis] > self.minimum[axis])
-                        || (self.maximum_vertices[axis] == vertex
-                            && position[axis] < self.maximum[axis])
-                })
-            });
+        let invalidated = changed_vertices.iter().any(|&vertex| {
+            let Some(&position) = mesh.positions.get(vertex as usize) else {
+                return self.minimum_vertices.contains(&vertex)
+                    || self.maximum_vertices.contains(&vertex);
+            };
+            if !position.is_finite() {
+                return true;
+            }
+            (0..3).any(|axis| {
+                (self.minimum_vertices[axis] == vertex && position[axis] > self.minimum[axis])
+                    || (self.maximum_vertices[axis] == vertex
+                        && position[axis] < self.maximum[axis])
+            })
+        });
         if invalidated {
             self.exact = false;
         }
         for &vertex in changed_vertices {
-            if !include(vertex) {
-                continue;
-            }
             if let Some(&position) = mesh.positions.get(vertex as usize)
                 && position.is_finite()
             {
@@ -842,16 +792,6 @@ where
     Ok(receiver)
 }
 
-fn remesh_disabled_reason(mesh: &Mesh) -> Option<String> {
-    source_eligibility(mesh)
-        .err()
-        .map(|error| error.to_string())
-}
-
-fn remesh_bounds(mesh: &Mesh) -> Option<MeshBounds> {
-    MeshBounds::from_referenced_mesh(mesh)
-}
-
 fn history_direction_label(direction: HistoryDirection) -> &'static str {
     match direction {
         HistoryDirection::Undo => "Undo",
@@ -873,65 +813,62 @@ enum WorkerJob {
         mesh: Box<Mesh>,
         target: Arc<MeshSnapshot>,
     },
-    RecoverSnapshot {
-        snapshot: Arc<MeshSnapshot>,
-    },
 }
 
-type ImportResult = Result<
-    (
-        Box<Mesh>,
-        CleanupReport,
-        Option<Box<PreparedMeshUpload>>,
-        Option<String>,
-        Option<MeshBounds>,
-    ),
-    String,
->;
-type VoxelWorkerResult = Result<
-    (
-        VoxelRemeshOutput,
-        Option<Box<PreparedMeshUpload>>,
-        Option<String>,
-        Option<MeshBounds>,
-    ),
-    String,
->;
-type SnapshotWorkerResult = Result<
-    (
-        Box<Mesh>,
-        Option<Box<PreparedMeshUpload>>,
-        Option<String>,
-        Option<MeshBounds>,
-    ),
-    String,
->;
+/// A mesh with everything the worker can derive from it before the UI thread installs it.
+struct PreparedMesh {
+    mesh: Mesh,
+    upload: Option<PreparedMeshUpload>,
+    remesh_disabled_reason: Option<String>,
+}
+
+impl PreparedMesh {
+    fn new(mesh: Mesh, preparer: Option<&MeshGpuPreparer>) -> Self {
+        Self {
+            upload: preparer.map(|preparer| preparer.prepare_mesh(&mesh)),
+            remesh_disabled_reason: source_eligibility(&mesh)
+                .err()
+                .map(|error| error.to_string()),
+            mesh,
+        }
+    }
+}
+
+struct RemeshedMesh {
+    source: Arc<MeshSnapshot>,
+    prepared: PreparedMesh,
+    voxel_size: f32,
+    source_faces: usize,
+    output_faces: usize,
+}
+
+struct RestoredMesh {
+    inverse: Arc<MeshSnapshot>,
+    prepared: PreparedMesh,
+}
+
+/// Runs a job so that a panic is reported like any other failure.
+fn catch_panic<T>(job: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(job)).unwrap_or_else(|payload| Err(panic_message(payload)))
+}
 
 enum WorkerResult {
     Import {
         path: PathBuf,
-        result: ImportResult,
+        result: Result<Box<(PreparedMesh, CleanupReport)>, String>,
     },
-    ExportCheckpoint(Arc<MeshSnapshot>),
     Export {
         path: PathBuf,
         mesh: Box<Mesh>,
         result: Result<(), String>,
     },
-    VoxelRemeshCheckpoint(Arc<MeshSnapshot>),
     VoxelRemesh {
         original: Box<Mesh>,
-        source: Option<Arc<MeshSnapshot>>,
-        result: Box<VoxelWorkerResult>,
+        result: Result<Box<RemeshedMesh>, String>,
     },
-    RestoreSnapshotCheckpoint(Arc<MeshSnapshot>),
     RestoreSnapshot {
         original: Box<Mesh>,
-        inverse: Option<Arc<MeshSnapshot>>,
-        result: SnapshotWorkerResult,
-    },
-    RecoverSnapshot {
-        result: SnapshotWorkerResult,
+        result: Result<Box<RestoredMesh>, String>,
     },
 }
 
@@ -950,178 +887,55 @@ impl BackgroundWorker {
         thread::Builder::new()
             .name("sculptlite-mesh-worker".to_owned())
             .spawn(move || {
+                let preparer = mesh_preparer.as_ref();
                 while let Ok(job) = job_receiver.recv() {
                     let result = match job {
                         WorkerJob::Import(path) => {
-                            let result = catch_unwind(AssertUnwindSafe(|| {
+                            let result = catch_panic(|| {
                                 let (mesh, report) =
                                     load_stl(&path).map_err(|error| error.to_string())?;
-                                let remesh_disabled_reason = remesh_disabled_reason(&mesh);
-                                let remesh_bounds = remesh_bounds(&mesh);
-                                let upload = mesh_preparer
-                                    .as_ref()
-                                    .map(|preparer| Box::new(preparer.prepare_mesh(&mesh)));
-                                Ok::<_, String>((
-                                    Box::new(mesh),
-                                    report,
-                                    upload,
-                                    remesh_disabled_reason,
-                                    remesh_bounds,
-                                ))
-                            }))
-                            .map_err(panic_message)
-                            .and_then(|result| result);
+                                Ok(Box::new((PreparedMesh::new(mesh, preparer), report)))
+                            });
                             WorkerResult::Import { path, result }
                         }
                         WorkerJob::Export { mesh, path } => {
-                            match catch_unwind(AssertUnwindSafe(|| {
-                                Arc::new(MeshSnapshot::capture(&mesh))
-                            }))
-                            .map_err(panic_message)
-                            {
-                                Ok(recovery) => {
-                                    if result_sender
-                                        .send(WorkerResult::ExportCheckpoint(recovery))
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    context.request_repaint();
-                                    let result = catch_unwind(AssertUnwindSafe(|| {
-                                        save_stl_atomic(&path, &mesh)
-                                            .map_err(|error| error.to_string())
-                                    }))
-                                    .map_err(panic_message)
-                                    .and_then(|result| result);
-                                    WorkerResult::Export { path, mesh, result }
-                                }
-                                Err(error) => WorkerResult::Export {
-                                    path,
-                                    mesh,
-                                    result: Err(format!(
-                                        "Could not capture the export recovery snapshot: {error}"
-                                    )),
-                                },
-                            }
+                            let result = catch_panic(|| {
+                                save_stl_atomic(&path, &mesh).map_err(|error| error.to_string())
+                            });
+                            WorkerResult::Export { path, mesh, result }
                         }
                         WorkerJob::VoxelRemesh { mesh, settings } => {
-                            match catch_unwind(AssertUnwindSafe(|| {
-                                Arc::new(MeshSnapshot::capture(&mesh))
-                            }))
-                            .map_err(panic_message)
-                            {
-                                Ok(source) => {
-                                    if result_sender
-                                        .send(WorkerResult::VoxelRemeshCheckpoint(Arc::clone(
-                                            &source,
-                                        )))
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    context.request_repaint();
-                                    let result = catch_unwind(AssertUnwindSafe(|| {
-                                        let output = voxel_remesh(&mesh, settings)
-                                            .map_err(|error| error.to_string())?;
-                                        let remesh_disabled_reason =
-                                            remesh_disabled_reason(&output.mesh);
-                                        let remesh_bounds = remesh_bounds(&output.mesh);
-                                        let upload = mesh_preparer.as_ref().map(|preparer| {
-                                            Box::new(preparer.prepare_mesh(&output.mesh))
-                                        });
-                                        Ok::<_, String>((
-                                            output,
-                                            upload,
-                                            remesh_disabled_reason,
-                                            remesh_bounds,
-                                        ))
-                                    }))
-                                    .map_err(panic_message)
-                                    .and_then(|result| result);
-                                    WorkerResult::VoxelRemesh {
-                                        original: mesh,
-                                        source: Some(source),
-                                        result: Box::new(result),
-                                    }
-                                }
-                                Err(error) => WorkerResult::VoxelRemesh {
-                                    original: mesh,
-                                    source: None,
-                                    result: Box::new(Err(format!(
-                                        "Could not capture the remesh history snapshot: {error}"
-                                    ))),
-                                },
+                            let result = catch_panic(|| {
+                                let source = Arc::new(MeshSnapshot::capture(&mesh));
+                                let output = voxel_remesh(&mesh, settings)
+                                    .map_err(|error| error.to_string())?;
+                                Ok(Box::new(RemeshedMesh {
+                                    source,
+                                    prepared: PreparedMesh::new(output.mesh, preparer),
+                                    voxel_size: output.voxel_size,
+                                    source_faces: output.source_faces,
+                                    output_faces: output.output_faces,
+                                }))
+                            });
+                            WorkerResult::VoxelRemesh {
+                                original: mesh,
+                                result,
                             }
                         }
                         WorkerJob::RestoreSnapshot { mesh, target } => {
-                            match catch_unwind(AssertUnwindSafe(|| {
-                                Arc::new(MeshSnapshot::capture(&mesh))
-                            }))
-                            .map_err(panic_message)
-                            {
-                                Ok(inverse) => {
-                                    if result_sender
-                                        .send(WorkerResult::RestoreSnapshotCheckpoint(Arc::clone(
-                                            &inverse,
-                                        )))
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    context.request_repaint();
-                                    let result = catch_unwind(AssertUnwindSafe(|| {
-                                        let restored = target
-                                            .restore_mesh()
-                                            .map_err(|error| error.to_string())?;
-                                        let remesh_disabled_reason =
-                                            remesh_disabled_reason(&restored);
-                                        let remesh_bounds = remesh_bounds(&restored);
-                                        let upload = mesh_preparer.as_ref().map(|preparer| {
-                                            Box::new(preparer.prepare_mesh(&restored))
-                                        });
-                                        Ok::<_, String>((
-                                            Box::new(restored),
-                                            upload,
-                                            remesh_disabled_reason,
-                                            remesh_bounds,
-                                        ))
-                                    }))
-                                    .map_err(panic_message)
-                                    .and_then(|result| result);
-                                    WorkerResult::RestoreSnapshot {
-                                        original: mesh,
-                                        inverse: Some(inverse),
-                                        result,
-                                    }
-                                }
-                                Err(error) => WorkerResult::RestoreSnapshot {
-                                    original: mesh,
-                                    inverse: None,
-                                    result: Err(format!(
-                                        "Could not capture the inverse history snapshot: {error}"
-                                    )),
-                                },
-                            }
-                        }
-                        WorkerJob::RecoverSnapshot { snapshot } => {
-                            let result = catch_unwind(AssertUnwindSafe(|| {
+                            let result = catch_panic(|| {
+                                let inverse = Arc::new(MeshSnapshot::capture(&mesh));
                                 let restored =
-                                    snapshot.restore_mesh().map_err(|error| error.to_string())?;
-                                let remesh_disabled_reason = remesh_disabled_reason(&restored);
-                                let remesh_bounds = remesh_bounds(&restored);
-                                let upload = mesh_preparer
-                                    .as_ref()
-                                    .map(|preparer| Box::new(preparer.prepare_mesh(&restored)));
-                                Ok::<_, String>((
-                                    Box::new(restored),
-                                    upload,
-                                    remesh_disabled_reason,
-                                    remesh_bounds,
-                                ))
-                            }))
-                            .map_err(panic_message)
-                            .and_then(|result| result);
-                            WorkerResult::RecoverSnapshot { result }
+                                    target.restore_mesh().map_err(|error| error.to_string())?;
+                                Ok(Box::new(RestoredMesh {
+                                    inverse,
+                                    prepared: PreparedMesh::new(restored, preparer),
+                                }))
+                            });
+                            WorkerResult::RestoreSnapshot {
+                                original: mesh,
+                                result,
+                            }
                         }
                     };
                     if result_sender.send(result).is_err() {
@@ -1145,40 +959,20 @@ enum BackgroundTask {
     Export {
         path: PathBuf,
         started: Instant,
-        recovery: Option<Arc<MeshSnapshot>>,
-        dirty_before: bool,
         after: Option<PendingAction>,
     },
     VoxelRemesh {
         started: Instant,
-        recovery: Option<Arc<MeshSnapshot>>,
-        dirty_before: bool,
-        settings: VoxelRemeshSettings,
     },
     RestoreSnapshot {
         started: Instant,
-        recovery: Option<Arc<MeshSnapshot>>,
-        dirty_before: bool,
         pending: PendingMeshReplacement,
-    },
-    RecoverSnapshot {
-        started: Instant,
-        recovery: Arc<MeshSnapshot>,
-        dirty: bool,
-        status: String,
-        after: Option<PendingAction>,
     },
 }
 
 impl BackgroundTask {
     fn owns_mesh(&self) -> bool {
-        matches!(
-            self,
-            Self::Export { .. }
-                | Self::VoxelRemesh { .. }
-                | Self::RestoreSnapshot { .. }
-                | Self::RecoverSnapshot { .. }
-        )
+        !matches!(self, Self::Import { .. })
     }
 
     fn progress_text(&self) -> String {
@@ -1197,18 +991,13 @@ impl BackgroundTask {
                     .unwrap_or("STL mesh");
                 (format!("Exporting {name}"), started)
             }
-            Self::VoxelRemesh { started, .. } => ("Voxel remeshing".to_owned(), started),
-            Self::RestoreSnapshot {
-                started, pending, ..
-            } => {
+            Self::VoxelRemesh { started } => ("Voxel remeshing".to_owned(), started),
+            Self::RestoreSnapshot { started, pending } => {
                 let label = match pending.direction() {
                     HistoryDirection::Undo => "Preparing undo",
                     HistoryDirection::Redo => "Preparing redo",
                 };
                 (label.to_owned(), started)
-            }
-            Self::RecoverSnapshot { started, .. } => {
-                ("Restoring the editable mesh".to_owned(), started)
             }
         };
         format!("{label}… {:.1}s", started.elapsed().as_secs_f32())
@@ -1436,15 +1225,12 @@ impl SculptLiteApp {
         context.request_repaint();
     }
 
-    fn install_import(
-        &mut self,
-        path: PathBuf,
-        mesh: Mesh,
-        report: CleanupReport,
-        upload: Option<PreparedMeshUpload>,
-        remesh_disabled_reason: Option<String>,
-        remesh_bounds: Option<MeshBounds>,
-    ) {
+    fn install_import(&mut self, path: PathBuf, prepared: PreparedMesh, report: CleanupReport) {
+        let PreparedMesh {
+            mesh,
+            upload,
+            remesh_disabled_reason,
+        } = prepared;
         let bounds = MeshBounds::from_mesh(&mesh);
         let (minimum, maximum) = bounds
             .map(MeshBounds::min_max)
@@ -1466,7 +1252,6 @@ impl SculptLiteApp {
             mesh: Some(mesh),
             bounds,
             remesh_disabled_reason,
-            remesh_bounds,
             source_path: path,
             dirty: false,
         });
@@ -1476,14 +1261,13 @@ impl SculptLiteApp {
         self.frame_render = FrameRenderBatch::default();
     }
 
-    fn install_worker_mesh(
-        &mut self,
-        mesh: Mesh,
-        upload: Option<PreparedMeshUpload>,
-        remesh_disabled_reason: Option<String>,
-        remesh_bounds: Option<MeshBounds>,
-        dirty: bool,
-    ) {
+    /// Replaces the mesh of the open document with a changed one.
+    fn install_worker_mesh(&mut self, prepared: PreparedMesh) {
+        let PreparedMesh {
+            mesh,
+            upload,
+            remesh_disabled_reason,
+        } = prepared;
         let bounds = MeshBounds::from_mesh(&mesh);
         self.sculpt.reset_for_mesh();
         if let (Some(renderer), Some(upload)) = (&self.renderer, upload) {
@@ -1493,8 +1277,7 @@ impl SculptLiteApp {
             document.mesh = Some(mesh);
             document.bounds = bounds;
             document.remesh_disabled_reason = remesh_disabled_reason;
-            document.remesh_bounds = remesh_bounds;
-            document.dirty = dirty;
+            document.dirty = true;
         }
         self.stroke_sampler = None;
         self.grab_transform = None;
@@ -1513,14 +1296,8 @@ impl SculptLiteApp {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
+                self.background_task = None;
                 self.worker_error = Some("The mesh worker stopped unexpectedly".to_owned());
-                let message = self.background_task.take().map_or_else(
-                    || Some("The mesh worker stopped".to_owned()),
-                    |task| self.recover_background_task(task, context, true),
-                );
-                if let Some(message) = message {
-                    self.error = Some(message);
-                }
                 return;
             }
         };
@@ -1529,47 +1306,19 @@ impl SculptLiteApp {
         };
 
         match (task, result) {
-            (
-                BackgroundTask::Import { .. },
-                WorkerResult::Import {
-                    path,
-                    result: Ok((mesh, report, upload, remesh_disabled_reason, remesh_bounds)),
-                },
-            ) => self.install_import(
-                path,
-                *mesh,
-                report,
-                upload.map(|upload| *upload),
-                remesh_disabled_reason,
-                remesh_bounds,
-            ),
-            (
-                BackgroundTask::Import { .. },
-                WorkerResult::Import {
-                    path,
-                    result: Err(error),
-                },
-            ) => {
-                self.status = "Import failed; the current mesh was left unchanged".to_owned();
-                self.error = Some(format!("Could not import {}\n\n{error}", path.display()));
-            }
-            (
-                BackgroundTask::Export {
-                    path,
-                    started,
-                    dirty_before,
-                    after,
-                    ..
-                },
-                WorkerResult::ExportCheckpoint(recovery),
-            ) => {
-                self.background_task = Some(BackgroundTask::Export {
-                    path,
-                    started,
-                    recovery: Some(recovery),
-                    dirty_before,
-                    after,
-                });
+            (BackgroundTask::Import { .. }, WorkerResult::Import { path, result }) => {
+                match result {
+                    Ok(imported) => {
+                        let (prepared, report) = *imported;
+                        self.install_import(path, prepared, report);
+                    }
+                    Err(error) => {
+                        self.status =
+                            "Import failed; the current mesh was left unchanged".to_owned();
+                        self.error =
+                            Some(format!("Could not import {}\n\n{error}", path.display()));
+                    }
+                }
             }
             (BackgroundTask::Export { after, .. }, WorkerResult::Export { path, mesh, result }) => {
                 if let Some(document) = self.document.as_mut() {
@@ -1594,118 +1343,51 @@ impl SculptLiteApp {
                 }
             }
             (
-                BackgroundTask::VoxelRemesh {
-                    started,
-                    dirty_before,
-                    settings,
-                    ..
-                },
-                WorkerResult::VoxelRemeshCheckpoint(recovery),
-            ) => {
-                self.background_task = Some(BackgroundTask::VoxelRemesh {
-                    started,
-                    recovery: Some(recovery),
-                    dirty_before,
-                    settings,
-                });
-            }
-            (
-                BackgroundTask::VoxelRemesh { started, .. },
-                WorkerResult::VoxelRemesh {
-                    original,
-                    source,
-                    result,
-                },
-            ) => {
-                let result = *result;
-                let result = source
-                    .ok_or_else(|| "The remesh history snapshot is unavailable".to_owned())
-                    .and_then(|source| result.map(|prepared| (source, prepared)));
-                match result {
-                    Ok((source, (output, upload, remesh_disabled_reason, remesh_bounds))) => {
-                        let VoxelRemeshOutput {
-                            mesh,
-                            voxel_size,
-                            source_faces,
-                            output_faces,
-                        } = output;
-                        self.install_worker_mesh(
-                            mesh,
-                            upload.map(|upload| *upload),
-                            remesh_disabled_reason,
-                            remesh_bounds,
-                            true,
-                        );
-                        let undoable = self.history.record(HistoryEntry::MeshReplacement(source));
-                        let undo_note = if undoable {
-                            String::new()
-                        } else {
-                            " · not undoable (history memory limit)".to_owned()
-                        };
-                        self.status = format!(
-                            "Voxel remeshed {} → {} faces in {:.1}s · voxel {:.6}{undo_note}",
-                            grouped(source_faces),
-                            grouped(output_faces),
-                            started.elapsed().as_secs_f32(),
-                            voxel_size,
-                        );
-                        drop(original);
-                    }
-                    Err(error) => {
-                        if let Some(document) = self.document.as_mut() {
-                            document.mesh = Some(*original);
-                        }
-                        self.status =
-                            "Voxel remesh failed; the original mesh was left unchanged".to_owned();
-                        self.error = Some(format!("Could not voxel remesh the mesh\n\n{error}"));
-                    }
+                BackgroundTask::VoxelRemesh { started },
+                WorkerResult::VoxelRemesh { original, result },
+            ) => match result {
+                Ok(remeshed) => {
+                    let RemeshedMesh {
+                        source,
+                        prepared,
+                        voxel_size,
+                        source_faces,
+                        output_faces,
+                    } = *remeshed;
+                    self.install_worker_mesh(prepared);
+                    let undo_note = if self.history.record(HistoryEntry::MeshReplacement(source)) {
+                        ""
+                    } else {
+                        " · not undoable (history memory limit)"
+                    };
+                    self.status = format!(
+                        "Voxel remeshed {} → {} faces in {:.1}s · voxel {:.6}{undo_note}",
+                        grouped(source_faces),
+                        grouped(output_faces),
+                        started.elapsed().as_secs_f32(),
+                        voxel_size,
+                    );
                 }
-            }
+                Err(error) => {
+                    if let Some(document) = self.document.as_mut() {
+                        document.mesh = Some(*original);
+                    }
+                    self.status =
+                        "Voxel remesh failed; the original mesh was left unchanged".to_owned();
+                    self.error = Some(format!("Could not voxel remesh the mesh\n\n{error}"));
+                }
+            },
             (
-                BackgroundTask::RestoreSnapshot {
-                    started,
-                    dirty_before,
-                    pending,
-                    ..
-                },
-                WorkerResult::RestoreSnapshotCheckpoint(recovery),
+                BackgroundTask::RestoreSnapshot { started, pending },
+                WorkerResult::RestoreSnapshot { original, result },
             ) => {
-                self.background_task = Some(BackgroundTask::RestoreSnapshot {
-                    started,
-                    recovery: Some(recovery),
-                    dirty_before,
-                    pending,
-                });
-            }
-            (
-                BackgroundTask::RestoreSnapshot {
-                    started,
-                    dirty_before,
-                    pending,
-                    ..
-                },
-                WorkerResult::RestoreSnapshot {
-                    original,
-                    inverse,
-                    result,
-                },
-            ) => {
-                let direction = pending.direction();
-                let result = inverse
-                    .ok_or_else(|| "The inverse history snapshot is unavailable".to_owned())
-                    .and_then(|inverse| result.map(|prepared| (inverse, prepared)));
+                let label = history_direction_label(pending.direction());
                 match result {
-                    Ok((inverse, (mesh, upload, remesh_disabled_reason, remesh_bounds))) => {
+                    Ok(restored) => {
+                        let RestoredMesh { inverse, prepared } = *restored;
                         match self.history.complete_mesh_replacement(pending, inverse) {
                             Ok(opposite_saved) => {
-                                self.install_worker_mesh(
-                                    *mesh,
-                                    upload.map(|upload| *upload),
-                                    remesh_disabled_reason,
-                                    remesh_bounds,
-                                    true,
-                                );
-                                let label = history_direction_label(direction);
+                                self.install_worker_mesh(prepared);
                                 let memory_note = if opposite_saved {
                                     ""
                                 } else {
@@ -1715,17 +1397,15 @@ impl SculptLiteApp {
                                     "{label} in {:.1}s{memory_note}",
                                     started.elapsed().as_secs_f32()
                                 );
-                                drop(original);
                             }
                             Err(error) => {
                                 self.history.clear();
                                 if let Some(document) = self.document.as_mut() {
                                     document.mesh = Some(*original);
-                                    document.dirty = dirty_before;
                                 }
                                 self.error = Some(format!(
                                     "Could not complete {}\n\n{error}",
-                                    history_direction_label(direction).to_lowercase()
+                                    label.to_lowercase()
                                 ));
                             }
                         }
@@ -1737,175 +1417,17 @@ impl SculptLiteApp {
                         }
                         if let Some(document) = self.document.as_mut() {
                             document.mesh = Some(*original);
-                            document.dirty = dirty_before;
                         }
-                        self.status = format!(
-                            "{} failed; the mesh was left unchanged",
-                            history_direction_label(direction)
-                        );
+                        self.status = format!("{label} failed; the mesh was left unchanged");
                         self.error = Some(format!(
                             "Could not prepare {}\n\n{error}",
-                            history_direction_label(direction).to_lowercase()
+                            label.to_lowercase()
                         ));
                     }
                 }
             }
-            (
-                BackgroundTask::RecoverSnapshot {
-                    dirty,
-                    status,
-                    after,
-                    ..
-                },
-                WorkerResult::RecoverSnapshot { result },
-            ) => match result {
-                Ok((mesh, upload, remesh_disabled_reason, remesh_bounds)) => {
-                    self.install_worker_mesh(
-                        *mesh,
-                        upload.map(|upload| *upload),
-                        remesh_disabled_reason,
-                        remesh_bounds,
-                        dirty,
-                    );
-                    self.pending_action = after;
-                    self.status = status;
-                }
-                Err(error) => {
-                    self.pending_action = after;
-                    self.error = Some(format!(
-                        "Could not restore the editable mesh on the replacement worker\n\n{error}"
-                    ));
-                }
-            },
-            (task, _) => {
-                let recovery = self.recover_background_task(task, context, false);
-                self.error = Some(recovery.map_or_else(
-                    || {
-                        "The mesh worker returned an unexpected result; recovery is in progress"
-                            .to_owned()
-                    },
-                    |recovery| {
-                        format!("The mesh worker returned an unexpected result.\n\n{recovery}")
-                    },
-                ));
-            }
+            _ => unreachable!("the mesh worker answers the job it was given"),
         }
-    }
-
-    fn recover_background_task(
-        &mut self,
-        task: BackgroundTask,
-        context: &egui::Context,
-        restart_worker: bool,
-    ) -> Option<String> {
-        if matches!(&task, BackgroundTask::Import { .. }) {
-            if restart_worker && let Err(error) = self.restart_worker(context) {
-                return Some(format!(
-                    "The mesh worker stopped before finishing the import, and its replacement could not start: {error}"
-                ));
-            }
-            return Some("The mesh worker stopped before finishing the import".to_owned());
-        }
-
-        let (recovery, dirty, status, after) = match task {
-            BackgroundTask::Import { .. } => unreachable!("imports returned above"),
-            BackgroundTask::Export {
-                recovery,
-                dirty_before,
-                after,
-                ..
-            } => (
-                recovery,
-                dirty_before,
-                "The export stopped; the editable mesh was restored".to_owned(),
-                after,
-            ),
-            BackgroundTask::VoxelRemesh {
-                recovery,
-                dirty_before,
-                ..
-            } => (
-                recovery,
-                dirty_before,
-                "The voxel remesh stopped; the original mesh was restored".to_owned(),
-                None,
-            ),
-            BackgroundTask::RestoreSnapshot {
-                recovery,
-                dirty_before,
-                pending,
-                ..
-            } => {
-                let direction = pending.direction();
-                if let Err(error) = self.history.cancel_mesh_replacement(pending) {
-                    self.history.clear();
-                    self.worker_error = Some(error.to_string());
-                }
-                (
-                    recovery,
-                    dirty_before,
-                    format!(
-                        "The {} stopped; the editable mesh was restored",
-                        history_direction_label(direction).to_lowercase()
-                    ),
-                    None,
-                )
-            }
-            BackgroundTask::RecoverSnapshot {
-                recovery,
-                dirty,
-                status,
-                after,
-                ..
-            } => (Some(recovery), dirty, status, after),
-        };
-
-        let Some(recovery) = recovery else {
-            self.pending_action = after;
-            return Some(
-                "The mesh worker stopped before supplying an editable-mesh recovery snapshot"
-                    .to_owned(),
-            );
-        };
-        if restart_worker && let Err(error) = self.restart_worker(context) {
-            self.pending_action = after;
-            return Some(format!(
-                "The mesh worker stopped, and its replacement could not start: {error}"
-            ));
-        }
-        let Some(worker) = &self.worker else {
-            self.pending_action = after;
-            return Some("The mesh worker is unavailable for recovery".to_owned());
-        };
-        match worker.sender.send(WorkerJob::RecoverSnapshot {
-            snapshot: Arc::clone(&recovery),
-        }) {
-            Ok(()) => {
-                self.background_task = Some(BackgroundTask::RecoverSnapshot {
-                    started: Instant::now(),
-                    recovery,
-                    dirty,
-                    status,
-                    after,
-                });
-                self.status = "Restoring the editable mesh on the replacement worker".to_owned();
-                context.request_repaint();
-                None
-            }
-            Err(_) => {
-                self.pending_action = after;
-                Some("The replacement mesh worker stopped before recovery began".to_owned())
-            }
-        }
-    }
-
-    fn restart_worker(&mut self, context: &egui::Context) -> Result<(), String> {
-        let mesh_preparer = self.renderer.as_ref().map(ViewportRenderer::mesh_preparer);
-        let worker = BackgroundWorker::start(context.clone(), mesh_preparer)
-            .map_err(|error| error.to_string())?;
-        self.worker = Some(worker);
-        self.worker_error = None;
-        Ok(())
     }
 
     fn export_as(&mut self, after: Option<PendingAction>, context: &egui::Context) -> bool {
@@ -2031,10 +1553,6 @@ impl SculptLiteApp {
         context: &egui::Context,
     ) -> bool {
         self.release_fly(context);
-        let dirty_before = self
-            .document
-            .as_ref()
-            .is_some_and(|document| document.dirty);
         let Some(mesh) = self
             .document
             .as_mut()
@@ -2057,8 +1575,6 @@ impl SculptLiteApp {
                 self.background_task = Some(BackgroundTask::Export {
                     path,
                     started: Instant::now(),
-                    recovery: None,
-                    dirty_before,
                     after,
                 });
                 context.request_repaint();
@@ -2089,10 +1605,6 @@ impl SculptLiteApp {
             self.status = reason.to_owned();
             return;
         }
-        let dirty_before = self
-            .document
-            .as_ref()
-            .is_some_and(|document| document.dirty);
         let Some(mesh) = self
             .document
             .as_mut()
@@ -2116,9 +1628,6 @@ impl SculptLiteApp {
             Ok(()) => {
                 self.background_task = Some(BackgroundTask::VoxelRemesh {
                     started: Instant::now(),
-                    recovery: None,
-                    dirty_before,
-                    settings,
                 });
                 self.status = "Sampling the signed-distance field".to_owned();
                 context.request_repaint();
@@ -2138,10 +1647,6 @@ impl SculptLiteApp {
     fn start_snapshot_restore(&mut self, pending: PendingMeshReplacement, context: &egui::Context) {
         let direction = pending.direction();
         let target = Arc::clone(pending.target());
-        let dirty_before = self
-            .document
-            .as_ref()
-            .is_some_and(|document| document.dirty);
         let Some(mesh) = self
             .document
             .as_mut()
@@ -2170,8 +1675,6 @@ impl SculptLiteApp {
             Ok(()) => {
                 self.background_task = Some(BackgroundTask::RestoreSnapshot {
                     started: Instant::now(),
-                    recovery: None,
-                    dirty_before,
                     pending,
                 });
                 self.status = format!("Preparing {}", history_direction_label(direction));
@@ -2240,10 +1743,6 @@ impl SculptLiteApp {
     fn refresh_document_bounds(&mut self) {
         if let Some(document) = self.document.as_mut() {
             document.bounds = document.mesh.as_ref().and_then(MeshBounds::from_mesh);
-            document.remesh_bounds = document
-                .mesh
-                .as_ref()
-                .and_then(MeshBounds::from_referenced_mesh);
         }
     }
 
@@ -2253,18 +1752,12 @@ impl SculptLiteApp {
         };
         let Some(mesh) = document.mesh.as_ref() else {
             document.bounds = None;
-            document.remesh_bounds = None;
             return;
         };
         if let Some(bounds) = document.bounds.as_mut() {
             bounds.update(mesh, changed_vertices);
         } else {
             document.bounds = MeshBounds::from_mesh(mesh);
-        }
-        if let Some(bounds) = document.remesh_bounds.as_mut() {
-            bounds.update_referenced(mesh, changed_vertices);
-        } else {
-            document.remesh_bounds = MeshBounds::from_referenced_mesh(mesh);
         }
     }
 
@@ -2943,7 +2436,7 @@ ui::field_label(ui, &label);
                                 if let Some((minimum, maximum)) = self
                                     .document
                                     .as_ref()
-                                    .and_then(|document| document.remesh_bounds)
+                                    .and_then(|document| document.bounds)
                                     .map(MeshBounds::min_max)
                                 {
                                     let longest_axis = (maximum - minimum).max_element();
@@ -3587,10 +3080,11 @@ if Button::new("Voxel remesh", Kind::Secondary)
         } else if let Some(warning) = warning {
             self.status = warning;
         }
-        if self.document.as_ref().is_some_and(|document| {
-            document.bounds.is_some_and(|bounds| !bounds.exact)
-                || document.remesh_bounds.is_some_and(|bounds| !bounds.exact)
-        }) {
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|document| document.bounds.is_some_and(|bounds| !bounds.exact))
+        {
             self.refresh_document_bounds();
         }
         self.stroke_sampler = None;
@@ -3874,30 +3368,15 @@ mod tests {
             })
             .unwrap();
 
-        let checkpoint = worker
-            .receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
-        let WorkerResult::VoxelRemeshCheckpoint(checkpoint) = checkpoint else {
-            panic!("remesh checkpoint expected");
-        };
-        assert_eq!(checkpoint.as_ref(), &expected);
-
         let result = worker
             .receiver
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        let WorkerResult::VoxelRemesh {
-            original,
-            source,
-            result,
-        } = result
-        else {
+        let WorkerResult::VoxelRemesh { original, result } = result else {
             panic!("remesh result expected");
         };
         assert!(result.is_err());
         assert_eq!(MeshSnapshot::capture(&original), expected);
-        assert_eq!(source.unwrap().as_ref(), &expected);
     }
 
     #[test]
@@ -3917,67 +3396,19 @@ mod tests {
             })
             .unwrap();
 
-        let checkpoint = worker
-            .receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
-        let WorkerResult::RestoreSnapshotCheckpoint(checkpoint) = checkpoint else {
-            panic!("restore checkpoint expected");
-        };
-        assert_eq!(checkpoint.as_ref(), &current_snapshot);
-
         let result = worker
             .receiver
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        let WorkerResult::RestoreSnapshot {
-            original,
-            inverse,
-            result,
-        } = result
-        else {
+        let WorkerResult::RestoreSnapshot { original, result } = result else {
             panic!("restore result expected");
         };
         assert_eq!(MeshSnapshot::capture(&original), current_snapshot);
-        assert_eq!(inverse.unwrap().as_ref(), &current_snapshot);
-        let (restored, upload, disabled_reason, remesh_bounds) = result.unwrap();
-        assert!(upload.is_none());
-        assert!(disabled_reason.is_none());
-        assert!(remesh_bounds.is_some_and(|bounds| {
-            let (minimum, maximum) = bounds.min_max();
-            (maximum - minimum).max_element() > 0.0
-        }));
-        assert_eq!(MeshSnapshot::capture(&restored), *target_snapshot);
-    }
-
-    #[test]
-    fn recovery_job_rebuilds_and_prepares_a_snapshot_off_thread() {
-        let worker = BackgroundWorker::start(egui::Context::default(), None).unwrap();
-        let mut source = closed_tetrahedron(1.0);
-        source.mask = vec![0.0, 0.2, 0.6, 1.0];
-        let snapshot = Arc::new(MeshSnapshot::capture(&source));
-        worker
-            .sender
-            .send(WorkerJob::RecoverSnapshot {
-                snapshot: Arc::clone(&snapshot),
-            })
-            .unwrap();
-
-        let result = worker
-            .receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
-        let WorkerResult::RecoverSnapshot { result } = result else {
-            panic!("recovery result expected");
-        };
-        let (restored, upload, disabled_reason, remesh_bounds) = result.unwrap();
-        assert!(upload.is_none());
-        assert!(disabled_reason.is_none());
-        assert!(remesh_bounds.is_some_and(|bounds| {
-            let (minimum, maximum) = bounds.min_max();
-            (maximum - minimum).max_element() > 0.0
-        }));
-        assert_eq!(MeshSnapshot::capture(&restored), *snapshot);
+        let RestoredMesh { inverse, prepared } = *result.ok().unwrap();
+        assert_eq!(inverse.as_ref(), &current_snapshot);
+        assert!(prepared.upload.is_none());
+        assert!(prepared.remesh_disabled_reason.is_none());
+        assert_eq!(MeshSnapshot::capture(&prepared.mesh), *target_snapshot);
     }
 
     #[test]
@@ -4407,11 +3838,6 @@ mod tests {
     }
 
     #[test]
-    fn mouse_samples_use_full_pressure() {
-        assert_eq!(MOUSE_PRESSURE, 1.0);
-    }
-
-    #[test]
     fn file_dialog_work_does_not_block_the_event_thread() {
         let context = egui::Context::default();
         let (release_sender, release_receiver) = mpsc::channel();
@@ -4659,30 +4085,6 @@ mod tests {
         assert!(!bounds.exact);
         bounds = MeshBounds::from_mesh(&mesh).unwrap();
         assert_eq!(bounds.min_max(), mesh.bounds().unwrap());
-    }
-
-    #[test]
-    fn remesh_bounds_track_only_referenced_vertices() {
-        let mut mesh = Mesh::new(
-            vec![
-                Vec3::ZERO,
-                Vec3::X,
-                Vec3::Y,
-                Vec3::new(10_000.0, 10_000.0, 10_000.0),
-            ],
-            vec![[0, 1, 2]],
-        )
-        .unwrap();
-        let mut bounds = MeshBounds::from_referenced_mesh(&mesh).unwrap();
-        assert_eq!(bounds.min_max(), (Vec3::ZERO, Vec3::ONE - Vec3::Z));
-
-        mesh.positions[3] = Vec3::splat(20_000.0);
-        bounds.update_referenced(&mesh, &[3]);
-        assert_eq!(bounds.min_max(), (Vec3::ZERO, Vec3::ONE - Vec3::Z));
-
-        mesh.positions[1].x = 2.0;
-        bounds.update_referenced(&mesh, &[1]);
-        assert_eq!(bounds.maximum.x, 2.0);
     }
 }
 
