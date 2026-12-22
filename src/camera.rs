@@ -501,10 +501,11 @@ impl Camera {
 
     fn orbit_near_far(&self) -> (f32, f32) {
         let radius = self.scene_radius.max(1.0e-4);
-        let near = (self.orbit.distance - radius * 2.5)
-            .max(radius * 0.001)
-            .max(1.0e-6);
-        let far = (self.orbit.distance + radius * 4.0).max(near * 2.0);
+        // Panning moves the target away from the object, so its distance says little about it.
+        let center = (self.bounds_minimum + self.bounds_maximum) * 0.5;
+        let distance = self.orbit.eye().distance(center);
+        let near = (distance - radius * 2.5).max(radius * 0.001).max(1.0e-6);
+        let far = (distance + radius * 4.0).max(near * 2.0);
         (near, far)
     }
 
@@ -744,6 +745,19 @@ mod tests {
 
         assert!((camera.orbit.target - before).dot(right) < 0.0);
         assert!((camera.orbit.target - before).dot(camera.orbit.up()).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn orbiting_after_a_pan_does_not_clip_the_object() {
+        for turn in [1.0, -1.0] {
+            let mut camera = Camera::default();
+            camera.fit(Vec3::splat(-1.0), Vec3::splat(1.0));
+            camera.zoom(-1_300.0);
+            camera.pan(Vec2::new(200.0, 0.0), viewport().height());
+            camera.orbit(Vec2::new(turn * FRAC_PI_2 / ORBIT_RADIANS_PER_POINT, 0.0));
+            let clip = camera.frame(viewport()).unwrap().view_projection() * Vec4::W;
+            assert!(clip.z > 0.0 && clip.z < clip.w, "{clip}");
+        }
     }
 
     #[test]
