@@ -671,13 +671,6 @@ impl Mesh {
         self.bounds().map(|(min, max)| min.midpoint(max))
     }
 
-    #[cfg(test)]
-    pub fn diagonal(&self) -> f32 {
-        self.bounds()
-            .map(|(min, max)| min.distance(max))
-            .unwrap_or(0.0)
-    }
-
     pub fn raycast(&self, origin: Vec3, direction: Vec3) -> Option<RayHit> {
         let direction = direction.try_normalize()?;
         if !origin.is_finite() {
@@ -813,7 +806,7 @@ impl MeshBvh {
         let node_index = self.allocate_node();
         if faces.len() <= BVH_LEAF_SIZE {
             let leaf = self.allocate_leaf(faces.to_vec());
-            let (min, max, _, _) = triangle_range_bounds(positions, triangles, faces);
+            let (min, max) = triangle_range_bounds(positions, triangles, faces);
             self.nodes[node_index as usize] = BvhNode {
                 min,
                 max,
@@ -924,7 +917,7 @@ impl MeshBvh {
     ) -> (Vec3, Vec3, i32) {
         let current = self.nodes[node as usize];
         let (min, max, height) = if current.is_leaf() {
-            let (min, max, _, _) = triangle_range_bounds(
+            let (min, max) = triangle_range_bounds(
                 positions,
                 triangles,
                 &self.leaf_faces[current.leaf as usize],
@@ -949,7 +942,7 @@ impl MeshBvh {
 
     fn refit_leaf(&mut self, node: u32, positions: &[Vec3], triangles: &[[u32; 3]]) {
         let leaf = self.nodes[node as usize].leaf;
-        let (min, max, _, _) =
+        let (min, max) =
             triangle_range_bounds(positions, triangles, &self.leaf_faces[leaf as usize]);
         self.nodes[node as usize].min = min;
         self.nodes[node as usize].max = max;
@@ -1267,23 +1260,17 @@ fn triangle_range_bounds(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
     indices: &[u32],
-) -> (Vec3, Vec3, Vec3, Vec3) {
+) -> (Vec3, Vec3) {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
-    let mut centroid_min = Vec3::splat(f32::INFINITY);
-    let mut centroid_max = Vec3::splat(f32::NEG_INFINITY);
     for &triangle_index in indices {
-        let triangle = triangles[triangle_index as usize];
-        for vertex in triangle {
+        for vertex in triangles[triangle_index as usize] {
             let position = positions[vertex as usize];
             min = min.min(position);
             max = max.max(position);
         }
-        let centroid = triangle_centroid(positions, triangle);
-        centroid_min = centroid_min.min(centroid);
-        centroid_max = centroid_max.max(centroid);
     }
-    (min, max, centroid_min, centroid_max)
+    (min, max)
 }
 
 fn centroid_range_bounds(centroids: &[Vec3], indices: &[u32]) -> (Vec3, Vec3) {
@@ -1605,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn bounds_center_and_diagonal_preserve_coordinates() {
+    fn bounds_and_center_preserve_coordinates() {
         let mesh = Mesh::new(
             vec![Vec3::new(-2.0, 3.0, 4.0), Vec3::new(6.0, 7.0, 8.0)],
             vec![],
@@ -1616,7 +1603,6 @@ mod tests {
             Some((Vec3::new(-2.0, 3.0, 4.0), Vec3::new(6.0, 7.0, 8.0)))
         );
         assert_eq!(mesh.center(), Some(Vec3::new(2.0, 5.0, 6.0)));
-        assert!((mesh.diagonal() - 9.797_959).abs() < 1.0e-5);
     }
 
     #[test]
