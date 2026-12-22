@@ -45,7 +45,6 @@ struct PointerHit {
 #[derive(Clone, Copy)]
 struct PointerDab {
     position: Pos2,
-    delta: Vec2,
     pressure: f32,
     modifiers: Modifiers,
     hit: Option<PointerHit>,
@@ -2848,7 +2847,6 @@ if Button::new("Voxel remesh", Kind::Secondary)
                         settings.radius = sculpt_input.radius_points * units_per_point;
                         let sample = BrushSample::from_hit(
                             &pointer_hit.hit,
-                            Vec3::ZERO,
                             pointer_hit.view_direction,
                             MOUSE_PRESSURE,
                             modifiers.ctrl,
@@ -2876,7 +2874,6 @@ if Button::new("Voxel remesh", Kind::Secondary)
                                 initial_dab.context,
                                 PointerDab {
                                     position: initial_dab.position,
-                                    delta: Vec2::ZERO,
                                     pressure: initial_dab.pressure,
                                     modifiers: initial_dab.modifiers,
                                     hit: Some(pointer_hit),
@@ -2997,7 +2994,6 @@ if Button::new("Voxel remesh", Kind::Secondary)
                 dab.context,
                 PointerDab {
                     position: dab.position,
-                    delta: Vec2::ZERO,
                     pressure: dab.pressure,
                     modifiers: dab.modifiers,
                     hit: None,
@@ -3035,7 +3031,6 @@ if Button::new("Voxel remesh", Kind::Secondary)
             dab.context,
             PointerDab {
                 position: dab.position,
-                delta: Vec2::ZERO,
                 pressure: dab.pressure,
                 modifiers: dab.modifiers,
                 hit: None,
@@ -3100,14 +3095,11 @@ if Button::new("Voxel remesh", Kind::Secondary)
 
         let depth_scale = (hit.distance / input.camera.distance().max(1.0e-6)).max(0.05);
         let units_per_point = input.camera.world_units_per_point() * depth_scale;
-        let world_drag = input.camera.right() * dab.delta.x * units_per_point
-            - input.camera.up() * dab.delta.y * units_per_point;
         let effective_tool = effective_tool(input.tool, dab.modifiers);
         let mut settings = input.brush;
         settings.radius = input.radius_points * units_per_point;
         let sample = BrushSample::from_hit(
             &hit,
-            world_drag,
             pointer_hit.view_direction,
             dab.pressure,
             dab.modifiers.ctrl,

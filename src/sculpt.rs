@@ -152,8 +152,6 @@ impl Default for BrushSettings {
 pub struct BrushSample {
     pub center: Vec3,
     pub normal: Vec3,
-    /// World-space pointer movement since the previous accepted sample.
-    pub drag_delta: Vec3,
     /// Direction from the camera towards the mesh.
     pub view_direction: Vec3,
     pub seed_triangle: u32,
@@ -172,7 +170,6 @@ impl BrushSample {
     #[must_use]
     pub fn from_hit(
         hit: &RayHit,
-        drag_delta: Vec3,
         view_direction: Vec3,
         pressure: f32,
         invert_modifier: bool,
@@ -180,7 +177,6 @@ impl BrushSample {
         Self {
             center: hit.position,
             normal: hit.normal,
-            drag_delta,
             view_direction,
             seed_triangle: hit.triangle,
             pressure,
@@ -192,7 +188,6 @@ impl BrushSample {
         Self {
             center: axis.reflect_point(self.center, plane_center),
             normal: axis.reflect_vector(self.normal),
-            drag_delta: axis.reflect_vector(self.drag_delta),
             view_direction: axis.reflect_vector(self.view_direction),
             seed_triangle,
             ..self
@@ -203,7 +198,6 @@ impl BrushSample {
 #[derive(Clone, Debug)]
 pub struct StrokeState {
     symmetry_center: Vec3,
-    mirrored_seed: Option<u32>,
     original: StrokeOriginals,
     coverage: CoverageMap,
     planes: HashMap<PlaneChannel, BrushFrame>,
@@ -335,7 +329,6 @@ impl SculptEngine {
             .get_or_insert_with(|| mesh.center().unwrap_or(Vec3::ZERO));
         self.active = Some(StrokeState {
             symmetry_center,
-            mirrored_seed: None,
             original: StrokeOriginals::default(),
             coverage: CoverageMap::new(),
             planes: HashMap::new(),
@@ -567,28 +560,19 @@ impl SculptEngine {
         }
 
         let symmetry_center = stroke.symmetry_center;
-        let cached_mirrored_seed = stroke.mirrored_seed;
+        let mut sample = sample;
+        if let Some(seed_triangle) = mesh.nearest_triangle(sample.center) {
+            sample.seed_triangle = seed_triangle;
+        }
         let mut samples = SmallVec::<[BrushSample; 2]>::from_slice(&[sample]);
 
         if let Some(axis) = settings.symmetry {
             let mirrored_center = axis.reflect_point(sample.center, symmetry_center);
-            let seed_triangle = cached_mirrored_seed
-                .filter(|&seed| triangle_is_near(mesh, seed, mirrored_center, settings.radius))
-                .or_else(|| mesh.nearest_triangle(mirrored_center));
-            if let Some(seed_triangle) = seed_triangle {
-                let mirrored = sample.reflected(axis, symmetry_center, seed_triangle);
-                samples.push(mirrored);
-                if let Some(stroke) = self.active.as_mut() {
-                    stroke.mirrored_seed = Some(seed_triangle);
-                }
+            if let Some(seed_triangle) = mesh.nearest_triangle(mirrored_center) {
+                samples.push(sample.reflected(axis, symmetry_center, seed_triangle));
             }
         }
 
-        for brush_sample in &mut samples {
-            if let Some(seed) = mesh.nearest_triangle(brush_sample.center) {
-                brush_sample.seed_triangle = seed;
-            }
-        }
         let mut passes = SmallVec::<[PreparedPass; 2]>::new();
         for (index, brush_sample) in samples.into_iter().enumerate() {
             passes.push(PreparedPass::new(
@@ -706,11 +690,10 @@ impl SculptEngine {
             if *position == next {
                 continue;
             }
-            if tool != SculptTool::Grab
-                && let Some(grabbed) = stroke
-                    .grab
-                    .as_mut()
-                    .and_then(|grab| grab.vertices.get_mut(&vertex))
+            if let Some(grabbed) = stroke
+                .grab
+                .as_mut()
+                .and_then(|grab| grab.vertices.get_mut(&vertex))
             {
                 grabbed.base += next - *position;
             }
@@ -977,7 +960,8 @@ fn propose_pass(
         }
 
         let unit_displacement = match tool {
-            SculptTool::Grab => pass.sample.drag_delta,
+            // Grab moves its anchored vertices in `apply_grab_delta` instead.
+            SculptTool::Grab => return,
             SculptTool::Draw => brush_normal * (direction * radius * 0.15),
             SculptTool::Clay => {
                 let plane_normal = frame.normal;
@@ -1374,17 +1358,6 @@ fn capture_source_positions(
     }
 }
 
-fn triangle_is_near(mesh: &Mesh, triangle: u32, point: Vec3, radius: f32) -> bool {
-    let Some(vertices) = mesh.triangles.get(triangle as usize) else {
-        return false;
-    };
-    vertices.iter().any(|&vertex| {
-        mesh.positions
-            .get(vertex as usize)
-            .is_some_and(|position| position.distance_squared(point) <= (radius * 2.0).powi(2))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,11 +1413,29 @@ mod tests {
         .expect("valid octahedron")
     }
 
+    /// The grid and a copy of it far away.
+    fn two_grids() -> Mesh {
+        let one = grid();
+        let count = one.positions.len() as u32;
+        let mut positions = one.positions.clone();
+        positions.extend(
+            one.positions
+                .iter()
+                .map(|&position| position + Vec3::X * 50.0),
+        );
+        let mut triangles = one.triangles.clone();
+        triangles.extend(
+            one.triangles
+                .iter()
+                .map(|face| face.map(|vertex| vertex + count)),
+        );
+        Mesh::new(positions, triangles).unwrap()
+    }
+
     fn sample(center: Vec3, seed_triangle: u32) -> BrushSample {
         BrushSample {
             center,
             normal: Vec3::Z,
-            drag_delta: Vec3::ZERO,
             view_direction: Vec3::NEG_Z,
             seed_triangle,
             pressure: 1.0,
@@ -2472,6 +2463,28 @@ mod tests {
         let outcome = engine.end_stroke(&mesh);
         assert!(outcome.warning.is_some());
         assert!(!outcome.edit.is_empty());
+    }
+
+    #[test]
+    fn a_dab_starts_at_the_triangle_nearest_to_its_center() {
+        let settings = test_settings();
+        let center = Vec3::new(0.6, 0.3, 0.0);
+        let dab = |seed| {
+            let mut mesh = two_grids();
+            let mut engine = SculptEngine::default();
+            engine.begin_stroke(&mesh);
+            assert!(engine.apply_sample(
+                &mut mesh,
+                SculptTool::Draw,
+                &settings,
+                sample(center, seed),
+                DabKind::Spatial,
+            ));
+            mesh.positions
+        };
+        let nearest = two_grids().nearest_triangle(center).unwrap();
+        let other_component = two_grids().triangles.len() as u32 - 1;
+        assert_eq!(dab(other_component), dab(nearest));
     }
 
     #[test]
