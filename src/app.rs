@@ -2665,7 +2665,7 @@ let label = shortcut_label(
                                     );
 ui::field_label(ui, &label);
 }
-                                    ui::slider(ui, egui::Slider::new(
+                                    ui::slider(ui, "Radius", egui::Slider::new(
                                             &mut self.brush_radius_points,
                                             MIN_BRUSH_RADIUS_POINTS..=MAX_BRUSH_RADIUS_POINTS,
                                         )
@@ -2687,7 +2687,7 @@ let label = shortcut_label(
                                     );
 ui::field_label(ui, &label);
 }
-                                    ui::slider(ui, egui::Slider::new(
+                                    ui::slider(ui, "Strength", egui::Slider::new(
                                         &mut self.brush.strength,
                                         0.01..=1.0,
                                     ));
@@ -2706,7 +2706,7 @@ let label = shortcut_label(
                                     );
 ui::field_label(ui, &label);
 }
-                                    ui::slider(ui, egui::Slider::new(
+                                    ui::slider(ui, "Hardness", egui::Slider::new(
                                         &mut self.brush.falloff,
                                         0.0..=0.95,
                                     ));
@@ -2745,7 +2745,7 @@ ui::field_label(ui, &label);
                                                     )
                                                     .on_hover_text(behavior.description());
                                                 }
-                                            });
+                                            }).response.accessible_name("Application");
                                     });
                                     if supports_application && selected != current {
                                         self.stroke_behaviors.set(self.tool, selected);
@@ -2766,6 +2766,7 @@ ui::field_label(ui, &label);
                                     ui.add_enabled_ui(airbrush, |ui| {
                                         ui::slider(
                                             ui,
+                                            "Rate",
                                             egui::Slider::new(
                                                 &mut self.airbrush_dabs_per_second,
                                                 MIN_AIRBRUSH_DABS_PER_SECOND
@@ -2829,7 +2830,7 @@ ui::field_label(ui, &label);
                                                     label,
                                                 );
                                             }
-                                        });
+                                        }).response.accessible_name("Symmetry axis");
                                 });
                             });
 
@@ -2916,6 +2917,7 @@ ui::field_label(ui, &label);
                                 ui.add_enabled_ui(mesh_ready, |ui| {
                                     ui::slider(
                                         ui,
+                                        "Voxel resolution",
                                         egui::Slider::new(
                                             &mut self.voxel_remesh_settings.resolution,
                                             MIN_REMESH_RESOLUTION..=MAX_REMESH_RESOLUTION,
@@ -3210,41 +3212,45 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     // Both side gaps, and the margin and border of the overlay itself.
                     let overlay_width = (rect.width() - 24.0 - 22.0).clamp(218.0, 698.0);
                     let mut dismiss = false;
-                    quick_controls_rect = egui::Area::new(egui::Id::new("quick_controls_overlay"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(rect.min + Vec2::splat(12.0))
-                        .constrain_to(rect)
-                        .default_width(overlay_width)
-                        .show(context, |ui| {
-                            ui::overlay_frame().show(ui, |ui| {
-                                ui.set_width(overlay_width);
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.spacing_mut().interact_size.y = 16.0;
-                                ui.horizontal(|ui| {
-                                    ui::section_label(ui, "Controls");
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        dismiss = ui::icon_button(
-                                            ui,
-                                            Icon::Close,
-                                            "Hide controls",
-                                            true,
-                                            "Hide controls",
-                                        )
-                                        .clicked();
+                    quick_controls_rect =
+                        egui::Area::new(egui::Id::unique("quick_controls_overlay"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(rect.min + Vec2::splat(12.0))
+                            .constrain_to(rect)
+                            .default_width(overlay_width)
+                            .show(context, |ui| {
+                                ui::overlay_frame().show(ui, |ui| {
+                                    ui.set_width(overlay_width);
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.spacing_mut().interact_size.y = 16.0;
+                                    ui.horizontal(|ui| {
+                                        ui::section_label(ui, "Controls");
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                dismiss = ui::icon_button(
+                                                    ui,
+                                                    Icon::Close,
+                                                    "Hide controls",
+                                                    true,
+                                                    "Hide controls",
+                                                )
+                                                .clicked();
+                                            },
+                                        );
                                     });
+                                    for (label, controls) in
+                                        [("Sculpt", sculpt_controls), (view_label, view_controls)]
+                                    {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new(label).size(11.5));
+                                            ui::field_label(ui, controls);
+                                        });
+                                    }
                                 });
-                                for (label, controls) in
-                                    [("Sculpt", sculpt_controls), (view_label, view_controls)]
-                                {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(label).size(11.5));
-                                        ui::field_label(ui, controls);
-                                    });
-                                }
-                            });
-                        })
-                        .response
-                        .rect;
+                            })
+                            .response
+                            .rect;
                     if dismiss {
                         self.show_quick_controls = false;
                     }
@@ -3691,11 +3697,12 @@ if Button::new("Voxel remesh", Kind::Secondary)
 }
 
 impl eframe::App for SculptLiteApp {
-    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let context = root_ui.ctx().clone();
-        self.poll_file_dialog(&context);
-        self.poll_background_task(&context);
-        self.enforce_fly_release(&context);
+    // Runs even while the desktop does not draw the window, when `ui` does not. Closing has to be
+    // decided here, or the window would close without asking about unsaved changes.
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_file_dialog(context);
+        self.poll_background_task(context);
+        self.enforce_fly_release(context);
         if context.input(|input| input.viewport().close_requested()) && !self.allow_close {
             if self.file_dialog.is_some() {
                 context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3718,13 +3725,16 @@ impl eframe::App for SculptLiteApp {
                 }
             }
         }
+    }
 
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let context = root_ui.ctx().clone();
         let dropped_stl = context.input(|input| {
             input
                 .raw
                 .dropped_files
                 .iter()
-                .filter_map(|file| file.path.clone())
+                .map(|file| file.path().to_path_buf())
                 .find(|path| {
                     path.extension()
                         .and_then(|extension| extension.to_str())
@@ -3972,35 +3982,41 @@ mod tests {
                 ..Default::default()
             };
             let mut panel_width = 0.0;
-            let _ = context.run_ui(input, |root_ui| {
-                let panel = egui::Panel::left("tools")
-                    .resizable(false)
-                    .default_size(240.0)
-                    .show(root_ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                egui::CollapsingHeader::new("Mask").default_open(true).show(
-                                    ui,
-                                    |ui| {
-                                        ui.horizontal(|ui| {
-                                            let width = two_column_item_width(
-                                                ui.available_width(),
-                                                ui.spacing().item_spacing.x,
-                                            );
-                                            ui.add_sized([width, 26.0], egui::Button::new("Clear"));
-                                            ui.add_sized(
-                                                [width, 26.0],
-                                                egui::Button::new("Invert"),
-                                            );
-                                        });
-                                    },
-                                );
-                            });
-                    });
-                panel_width = panel.response.rect.width();
-                egui::CentralPanel::default().show(root_ui, |_| {});
-            });
+            context
+                .run_ui(input, |root_ui| {
+                    let panel = egui::Panel::left("tools")
+                        .resizable(false)
+                        .default_size(240.0)
+                        .show(root_ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    egui::CollapsingHeader::new("Mask").default_open(true).show(
+                                        ui,
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                let width = two_column_item_width(
+                                                    ui.available_width(),
+                                                    ui.spacing().item_spacing.x,
+                                                );
+                                                ui.add_sized(
+                                                    [width, 26.0],
+                                                    egui::Button::new("Clear"),
+                                                );
+                                                ui.add_sized(
+                                                    [width, 26.0],
+                                                    egui::Button::new("Invert"),
+                                                );
+                                            });
+                                        },
+                                    );
+                                });
+                        });
+                    panel_width = panel.response.rect.width();
+                    egui::CentralPanel::default().show(root_ui, |_| {});
+                })
+                .textures_delta
+                .clear();
 
             assert_eq!(panel_width, 240.0, "panel grew on frame {frame}");
         }
@@ -4139,6 +4155,7 @@ mod tests {
             unit: egui::MouseWheelUnit::Page,
             delta: Vec2::new(0.0, 20.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: Modifiers::NONE,
         }];
         assert_eq!(fly_wheel_points(&events, 600.0), MAX_FLY_WHEEL_POINTS);
@@ -4436,20 +4453,23 @@ mod tests {
     #[test]
     fn inline_shortcut_labels_put_the_key_after_the_label_in_parentheses() {
         let context = egui::Context::default();
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
-            assert_eq!(
-                shortcut_label(
-                    ui.ctx(),
-                    "Draw",
-                    &[ShortcutAction::SelectTool(SculptTool::Draw)]
-                ),
-                "Draw (1)"
-            );
-            assert_eq!(
-                shortcut_label(ui.ctx(), "Off", &[ShortcutAction::SetSymmetry(None)]),
-                "Off (\\)"
-            );
-        });
+        context
+            .run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(
+                    shortcut_label(
+                        ui.ctx(),
+                        "Draw",
+                        &[ShortcutAction::SelectTool(SculptTool::Draw)]
+                    ),
+                    "Draw (1)"
+                );
+                assert_eq!(
+                    shortcut_label(ui.ctx(), "Off", &[ShortcutAction::SetSymmetry(None)]),
+                    "Off (\\)"
+                );
+            })
+            .textures_delta
+            .clear();
     }
 
     #[test]

@@ -10,33 +10,33 @@ authors = ["David Kaufmann"]
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
-eframe = { version = "0.35", default-features = false, features = ["accesskit", "default_fonts", "wayland", "x11", "wgpu_no_default_features"] }
-egui-wgpu = { version = "0.35", default-features = false, features = ["winit"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wayland", "x11", "wgpu_no_default_features"] }
+egui-wgpu = { version = "0.38.1", default-features = false, features = ["winit"] }
 env_logger = "0.11"
 glam = { version = "0.33", features = ["bytemuck"] }
 hashbrown = "0.16"
 manifold-rust = { version = "=0.9.0", features = ["parallel"] }
 pollster = "0.4"
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 smallvec = "1.15"
 stl_io = "0.11"
 thiserror = "2"
-wgpu = { version = "29", default-features = false, features = ["std", "wgsl"] }
+wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-wgpu = { version = "29", default-features = false, features = ["vulkan", "gles"] }
+wgpu = { version = "30.0", default-features = false, features = ["vulkan", "gles"] }
 
 [target.'cfg(windows)'.dependencies]
-wgpu = { version = "29", default-features = false, features = ["dx12", "vulkan"] }
+wgpu = { version = "30.0", default-features = false, features = ["dx12", "vulkan"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-wgpu = { version = "29", default-features = false, features = ["metal"] }
+wgpu = { version = "30.0", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
-egui_kittest = { version = "0.35", default-features = false, features = ["eframe", "wgpu"] }
+egui_kittest = { version = "0.38.1", default-features = false, features = ["eframe", "wgpu"] }
 tempfile = "3"
 
 [profile.release]

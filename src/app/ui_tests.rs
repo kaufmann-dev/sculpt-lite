@@ -3,7 +3,10 @@
 
 use std::{path::Path, time::Duration};
 
-use eframe::egui::{Key, Vec2, vec2};
+use eframe::{
+    App as _,
+    egui::{self, Key, Vec2, vec2},
+};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -121,4 +124,38 @@ fn loaded_window_switches_cameras_and_asks_before_discarding() {
     harness.run_steps(3);
     assert!(harness.state().pending_action.is_none());
     assert!(harness.state().document.is_some());
+}
+
+/// Presses the window's close button while the desktop does not draw the window, so only
+/// `App::logic` runs. Returns whether the window closes.
+fn closes_while_not_drawn(harness: &mut Harness<'_, SculptLiteApp>) -> bool {
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let ctx = harness.ctx.clone();
+    let output = ctx.run_logic(&input, |ctx| {
+        harness
+            .state_mut()
+            .logic(ctx, &mut eframe::Frame::_new_kittest());
+    });
+    !output
+        .viewport_commands
+        .get(&egui::ViewportId::ROOT)
+        .is_some_and(|commands| commands.contains(&egui::ViewportCommand::CancelClose))
+}
+
+#[test]
+fn closing_a_window_that_is_not_drawn_asks_about_unsaved_changes() {
+    let mut harness = harness(vec2(1280.0, 800.0));
+    load(&mut harness);
+    assert!(closes_while_not_drawn(&mut harness));
+
+    harness.state_mut().document.as_mut().unwrap().dirty = true;
+    assert!(!closes_while_not_drawn(&mut harness));
+    harness.run_steps(3);
+    harness.get_by_label("Discard changes");
 }

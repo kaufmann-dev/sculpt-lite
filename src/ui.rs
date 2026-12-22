@@ -2,8 +2,8 @@
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, Margin, Painter, Pos2, Rect, Response,
-    RichText, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, WidgetType,
-    pos2, vec2,
+    RichText, Role, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2,
+    vec2,
 };
 
 use crate::theme;
@@ -178,7 +178,7 @@ fn focus_ring(ui: &Ui, response: &Response, radius: f32) {
 pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, tooltip: &str) -> Response {
     ui.add_enabled_ui(enabled, |ui| {
         let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
         let (fill, border, fg) = if response.hovered() {
             (theme::HOVERED, theme::BORDER, theme::TEXT)
         } else {
@@ -283,7 +283,7 @@ impl<'a> Button<'a> {
             let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
             response.widget_info(|| WidgetInfo {
                 selected: self.selected,
-                ..WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.label)
+                ..WidgetInfo::labeled(Role::Button, ui.is_enabled(), self.label)
             });
             let (fill, border, fg) = kind_colors(self.kind, response.hovered());
             let painter = ui.painter();
@@ -368,12 +368,7 @@ pub fn segmented_toggle<T: PartialEq + Copy>(
                         let (rect, response) =
                             ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
                         response.widget_info(|| {
-                            WidgetInfo::selected(
-                                WidgetType::Button,
-                                ui.is_enabled(),
-                                selected,
-                                label,
-                            )
+                            WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, label)
                         });
                         let (fill, border, fg) = if selected {
                             (theme::SELECTED, theme::BORDER_STRONG, theme::TEXT)
@@ -484,13 +479,15 @@ pub fn card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         });
 }
 
-/// A slider that leaves room for its value, so the row never exceeds the available width.
-pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
+/// A slider that leaves room for its value, so the row never exceeds the available width. `name`
+/// is what screen readers announce.
+pub fn slider(ui: &mut Ui, name: &str, slider: egui::Slider<'_>) -> Response {
     ui.scope(|ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 92.0).max(40.0);
         ui.add(slider)
     })
     .inner
+    .accessible_name(name)
 }
 
 /// A checkbox whose empty box stands out from the surface behind it.
@@ -522,8 +519,7 @@ pub fn tool_button(
     width: f32,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), selected, name));
+    response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, name));
     let (fill, border, fg) = if selected {
         (theme::SELECTED, theme::BORDER_STRONG, theme::TEXT)
     } else if response.hovered() {
@@ -622,7 +618,7 @@ pub fn error_pill(ui: &mut Ui, text: &str) -> Response {
     let galley = ui.painter().layout_job(job);
     let width = (galley.size().x + 26.0).min(max_width);
     let (rect, response) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
     let painter = ui.painter();
     painter.rect(
         rect,
@@ -659,7 +655,7 @@ pub fn drop_overlay(ctx: &egui::Context, text: &str) {
     if ctx.input(|input| input.raw.hovered_files.is_empty()) {
         return;
     }
-    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_overlay"));
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop_overlay"));
     let painter = ctx.layer_painter(layer);
     let screen = ctx.content_rect();
     painter.rect_filled(
@@ -701,7 +697,7 @@ fn dialog_frame() -> Frame {
 
 /// Blocks the window while something outside it needs an answer. It cannot be dismissed.
 pub fn waiting_modal(ctx: &egui::Context, title: &str, message: &str) {
-    egui::Modal::new(egui::Id::new("waiting_modal"))
+    egui::Modal::new(egui::Id::unique("waiting_modal"))
         .backdrop_color(Color32::from_black_alpha(156))
         .frame(dialog_frame())
         .show(ctx, |ui| {
@@ -733,7 +729,7 @@ pub fn modal(
 ) -> ModalResponse {
     let mut close = false;
     let mut clicked = None;
-    let modal = egui::Modal::new(egui::Id::new(("modal", title)))
+    let modal = egui::Modal::new(egui::Id::unique(("modal", title)))
         .backdrop_color(Color32::from_black_alpha(156))
         .frame(dialog_frame())
         .show(ctx, |ui| {

@@ -664,7 +664,7 @@ fn create_pipeline(
             module: shader,
             entry_point: Some(spec.vertex_entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[GpuVertex::layout()],
+            buffers: &[Some(GpuVertex::layout())],
         },
         primitive: wgpu::PrimitiveState {
             topology: spec.topology,
@@ -729,7 +729,10 @@ impl BufferSlot {
             mapped_at_creation: true,
         });
         {
-            let mut mapped = buffer.slice(..required).get_mapped_range_mut();
+            let mut mapped = buffer
+                .slice(..required)
+                .get_mapped_range_mut()
+                .expect("a buffer created mapped can be written");
             mapped.copy_from_slice(bytes);
         }
         buffer.unmap();

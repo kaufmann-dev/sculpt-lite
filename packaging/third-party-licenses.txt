@@ -1261,7 +1261,7 @@ Apache License
 Apache License 2.0
 
 Used by:
-- accesskit_winit 0.32.2 (https://github.com/AccessKit/accesskit)
+- accesskit_winit 0.34.3 (https://github.com/AccessKit/accesskit)
 - gl_generator 0.14.0 (https://github.com/brendanzab/gl-rs/)
 - khronos_api 3.1.0 (https://github.com/brendanzab/gl-rs/)
 - manifold-rust 0.9.0 (https://github.com/larsbrubaker/manifold-rust)
@@ -1417,135 +1417,6 @@ SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
 FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
 ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-
-================================================================================
-Creative Commons Zero v1.0 Universal
-
-Used by:
-- hexf-parse 0.2.1 (https://github.com/lifthrasiir/hexf)
-
-Creative Commons Legal Code
-
-CC0 1.0 Universal
-
-    CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
-    LEGAL SERVICES. DISTRIBUTION OF THIS DOCUMENT DOES NOT CREATE AN
-    ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
-    INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
-    REGARDING THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS
-    PROVIDED HEREUNDER, AND DISCLAIMS LIABILITY FOR DAMAGES RESULTING FROM
-    THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED
-    HEREUNDER.
-
-Statement of Purpose
-
-The laws of most jurisdictions throughout the world automatically confer
-exclusive Copyright and Related Rights (defined below) upon the creator
-and subsequent owner(s) (each and all, an "owner") of an original work of
-authorship and/or a database (each, a "Work").
-
-Certain owners wish to permanently relinquish those rights to a Work for
-the purpose of contributing to a commons of creative, cultural and
-scientific works ("Commons") that the public can reliably and without fear
-of later claims of infringement build upon, modify, incorporate in other
-works, reuse and redistribute as freely as possible in any form whatsoever
-and for any purposes, including without limitation commercial purposes.
-These owners may contribute to the Commons to promote the ideal of a free
-culture and the further production of creative, cultural and scientific
-works, or to gain reputation or greater distribution for their Work in
-part through the use and efforts of others.
-
-For these and/or other purposes and motivations, and without any
-expectation of additional consideration or compensation, the person
-associating CC0 with a Work (the "Affirmer"), to the extent that he or she
-is an owner of Copyright and Related Rights in the Work, voluntarily
-elects to apply CC0 to the Work and publicly distribute the Work under its
-terms, with knowledge of his or her Copyright and Related Rights in the
-Work and the meaning and intended legal effect of CC0 on those rights.
-
-1. Copyright and Related Rights. A Work made available under CC0 may be
-protected by copyright and related or neighboring rights ("Copyright and
-Related Rights"). Copyright and Related Rights include, but are not
-limited to, the following:
-
-  i. the right to reproduce, adapt, distribute, perform, display,
-     communicate, and translate a Work;
- ii. moral rights retained by the original author(s) and/or performer(s);
-iii. publicity and privacy rights pertaining to a person's image or
-     likeness depicted in a Work;
- iv. rights protecting against unfair competition in regards to a Work,
-     subject to the limitations in paragraph 4(a), below;
-  v. rights protecting the extraction, dissemination, use and reuse of data
-     in a Work;
- vi. database rights (such as those arising under Directive 96/9/EC of the
-     European Parliament and of the Council of 11 March 1996 on the legal
-     protection of databases, and under any national implementation
-     thereof, including any amended or successor version of such
-     directive); and
-vii. other similar, equivalent or corresponding rights throughout the
-     world based on applicable law or treaty, and any national
-     implementations thereof.
-
-2. Waiver. To the greatest extent permitted by, but not in contravention
-of, applicable law, Affirmer hereby overtly, fully, permanently,
-irrevocably and unconditionally waives, abandons, and surrenders all of
-Affirmer's Copyright and Related Rights and associated claims and causes
-of action, whether now known or unknown (including existing as well as
-future claims and causes of action), in the Work (i) in all territories
-worldwide, (ii) for the maximum duration provided by applicable law or
-treaty (including future time extensions), (iii) in any current or future
-medium and for any number of copies, and (iv) for any purpose whatsoever,
-including without limitation commercial, advertising or promotional
-purposes (the "Waiver"). Affirmer makes the Waiver for the benefit of each
-member of the public at large and to the detriment of Affirmer's heirs and
-successors, fully intending that such Waiver shall not be subject to
-revocation, rescission, cancellation, termination, or any other legal or
-equitable action to disrupt the quiet enjoyment of the Work by the public
-as contemplated by Affirmer's express Statement of Purpose.
-
-3. Public License Fallback. Should any part of the Waiver for any reason
-be judged legally invalid or ineffective under applicable law, then the
-Waiver shall be preserved to the maximum extent permitted taking into
-account Affirmer's express Statement of Purpose. In addition, to the
-extent the Waiver is so judged Affirmer hereby grants to each affected
-person a royalty-free, non transferable, non sublicensable, non exclusive,
-irrevocable and unconditional license to exercise Affirmer's Copyright and
-Related Rights in the Work (i) in all territories worldwide, (ii) for the
-maximum duration provided by applicable law or treaty (including future
-time extensions), (iii) in any current or future medium and for any number
-of copies, and (iv) for any purpose whatsoever, including without
-limitation commercial, advertising or promotional purposes (the
-"License"). The License shall be deemed effective as of the date CC0 was
-applied by Affirmer to the Work. Should any part of the License for any
-reason be judged legally invalid or ineffective under applicable law, such
-partial invalidity or ineffectiveness shall not invalidate the remainder
-of the License, and in such case Affirmer hereby affirms that he or she
-will not (i) exercise any of his or her remaining Copyright and Related
-Rights in the Work or (ii) assert any associated claims and causes of
-action with respect to the Work, in either case contrary to Affirmer's
-express Statement of Purpose.
-
-4. Limitations and Disclaimers.
-
- a. No trademark or patent rights held by Affirmer are waived, abandoned,
-    surrendered, licensed or otherwise affected by this document.
- b. Affirmer offers the Work as-is and makes no representations or
-    warranties of any kind concerning the Work, express, implied,
-    statutory or otherwise, including without limitation warranties of
-    title, merchantability, fitness for a particular purpose, non
-    infringement, or the absence of latent or other defects, accuracy, or
-    the present or absence of errors, whether or not discoverable, all to
-    the greatest extent permissible under applicable law.
- c. Affirmer disclaims responsibility for clearing rights of other persons
-    that may apply to the Work or any use thereof, including without
-    limitation any person's Copyright and Related Rights in the Work.
-    Further, Affirmer disclaims responsibility for obtaining any necessary
-    consents, permissions or other rights required for any use of the
-    Work.
- d. Affirmer understands and acknowledges that Creative Commons is not a
-    party to this document and has no duty or obligation with respect to
-    this CC0 or use of the Work.
 
 
 ================================================================================
@@ -1724,7 +1595,6 @@ MIT License
 
 Used by:
 - core-foundation-sys 0.8.7 (https://github.com/servo/core-foundation-rs)
-- core-foundation 0.10.1 (https://github.com/servo/core-foundation-rs)
 - core-foundation 0.9.4 (https://github.com/servo/core-foundation-rs)
 - core-graphics-types 0.1.3 (https://github.com/servo/core-foundation-rs)
 - core-graphics 0.23.2 (https://github.com/servo/core-foundation-rs)
@@ -1789,42 +1659,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-- form_urlencoded 1.2.2 (https://github.com/servo/rust-url)
-
-Copyright (c) 2013-2016 The rust-url developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-================================================================================
-MIT License
-
-Used by:
-- idna 1.1.0 (https://github.com/servo/rust-url/)
 - percent-encoding 2.3.2 (https://github.com/servo/rust-url/)
-- url 2.5.8 (https://github.com/servo/rust-url)
 
 Copyright (c) 2013-2025 The rust-url developers
 
@@ -1929,7 +1764,7 @@ MIT License
 Used by:
 - bitflags 1.3.2 (https://github.com/bitflags/bitflags)
 - bitflags 2.13.1 (https://github.com/bitflags/bitflags)
-- log 0.4.33 (https://github.com/rust-lang/log)
+- log 0.4.35 (https://github.com/rust-lang/log)
 - num-traits 0.2.19 (https://github.com/rust-num/num-traits)
 - regex-automata 0.4.16 (https://github.com/rust-lang/regex)
 - regex-syntax 0.8.11 (https://github.com/rust-lang/regex)
@@ -2000,6 +1835,34 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
+- nom 8.0.0 (https://github.com/rust-bakery/nom)
+
+Copyright (c) 2014-2019 Geoffroy Couprie
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License
+
+Used by:
 - flate2 1.1.9 (https://github.com/rust-lang/flate2-rs)
 
 Copyright (c) 2014-2026 Alex Crichton
@@ -2034,7 +1897,8 @@ MIT License
 
 Used by:
 - either 1.16.0 (https://github.com/rayon-rs/either)
-- itertools 0.14.0 (https://github.com/rust-itertools/itertools)
+- itertools 0.15.0 (https://github.com/rust-itertools/itertools)
+- petgraph 0.8.3 (https://github.com/petgraph/petgraph)
 
 Copyright (c) 2015
 
@@ -2169,6 +2033,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
+- unicode-properties 0.1.5 (https://github.com/unicode-rs/unicode-properties)
 - unicode-segmentation 1.13.3 (https://github.com/unicode-rs/unicode-segmentation)
 - unicode-width 0.2.2 (https://github.com/unicode-rs/unicode-width)
 
@@ -2259,6 +2124,39 @@ Used by:
 - png 0.18.1 (https://github.com/image-rs/image-png)
 
 Copyright (c) 2015 nwin
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License
+
+Used by:
+- fixedbitset 0.5.9 (https://github.com/petgraph/fixedbitset)
+
+Copyright (c) 2015-2017
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2808,7 +2706,7 @@ THE SOFTWARE.
 MIT License
 
 Used by:
-- fearless_simd 0.4.1 (https://github.com/linebender/fearless_simd)
+- fearless_simd 1.4.0 (https://github.com/linebender/fearless_simd)
 - kurbo 0.13.1 (https://github.com/linebender/kurbo)
 - peniko 0.6.1 (https://github.com/linebender/peniko)
 - polycool 0.4.0 (https://github.com/linebender/kurbo)
@@ -2844,7 +2742,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-- smallvec 1.15.2 (https://github.com/servo/rust-smallvec)
+- smallvec 1.16.7 (https://github.com/smallvec/smallvec)
 
 Copyright (c) 2018 The Servo Project Developers
 
@@ -3066,11 +2964,9 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-- font-types 0.11.3 (https://github.com/googlefonts/fontations)
-- read-fonts 0.39.2 (https://github.com/googlefonts/fontations)
-- skrifa 0.42.1 (https://github.com/googlefonts/fontations)
+- presser 0.3.1 (https://github.com/EmbarkStudios/presser)
 
-Copyright (c) 2019 Colin Rothfels
+Copyright (c) 2019 Embark Studios
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3101,9 +2997,44 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-- presser 0.3.1 (https://github.com/EmbarkStudios/presser)
+- font-types 0.12.7 (https://github.com/googlefonts/fontations)
+- read-fonts 0.46.0 (https://github.com/googlefonts/fontations)
+- skrifa 0.49.0 (https://github.com/googlefonts/fontations)
 
-Copyright (c) 2019 Embark Studios
+Copyright (c) 2019 Fontations Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License
+
+Used by:
+- wl-clipboard-rs 0.9.5 (https://github.com/YaLTeR/wl-clipboard-rs)
+
+Copyright (c) 2019 Ivan Molodetskikh
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3297,6 +3228,7 @@ MIT License
 
 Used by:
 - pollster 0.4.0 (https://github.com/zesterer/pollster)
+- pollster 1.0.3 (https://github.com/zesterer/pollster)
 
 Copyright (c) 2020-2021 Joshua Barretto
 
@@ -3520,12 +3452,12 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-- zbus 5.18.0 (https://github.com/z-galaxy/zbus/)
-- zbus_macros 5.18.0 (https://github.com/z-galaxy/zbus/)
+- zbus 5.19.0 (https://github.com/z-galaxy/zbus/)
+- zbus_macros 5.19.0 (https://github.com/z-galaxy/zbus/)
 - zbus_names 4.3.4 (https://github.com/z-galaxy/zbus/)
 - zbus_xml 5.2.1 (https://github.com/z-galaxy/zbus/)
-- zvariant 5.13.1 (https://github.com/z-galaxy/zbus/)
-- zvariant_derive 5.13.1 (https://github.com/z-galaxy/zbus/)
+- zvariant 5.15.1 (https://github.com/z-galaxy/zbus/)
+- zvariant_derive 5.15.1 (https://github.com/z-galaxy/zbus/)
 
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -3558,9 +3490,75 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-- bit-set 0.9.1 (https://github.com/contain-rs/bit-set)
+- fearless_simd_macros 0.1.0 (https://github.com/linebender/fearless_simd)
+
+Copyright (c) 2026 The Fearless SIMD authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License
+
+Used by:
+- bit-set 0.10.0 (https://github.com/contain-rs/bit-set)
 
 Copyright (c) 2026 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License
+
+Used by:
+- zcheapstr 1.4.0 (https://github.com/z-galaxy/zcheapstr/)
+
+Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3601,9 +3599,9 @@ Used by:
 - env_logger 0.11.11 (https://github.com/rust-cli/env_logger)
 - is_terminal_polyfill 1.70.2 (https://github.com/polyfill-rs/is_terminal_polyfill)
 - once_cell_polyfill 1.70.2 (https://github.com/polyfill-rs/once_cell_polyfill)
-- toml_datetime 1.1.1+spec-1.1.0 (https://github.com/toml-rs/toml)
+- toml_datetime 1.1.3+spec-1.1.0 (https://github.com/toml-rs/toml)
 - toml_edit 0.25.13+spec-1.1.0 (https://github.com/toml-rs/toml)
-- toml_parser 1.1.2+spec-1.1.0 (https://github.com/toml-rs/toml)
+- toml_parser 1.1.7+spec-1.1.0 (https://github.com/toml-rs/toml)
 
 Copyright (c) Individual contributors
 
@@ -3633,39 +3631,6 @@ Used by:
 - libc 0.2.186 (https://github.com/rust-lang/libc)
 
 Copyright (c) The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-================================================================================
-MIT License
-
-Used by:
-- idna_adapter 1.2.2 (https://github.com/hsivonen/idna_adapter)
-
-Copyright (c) The rust-url developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3885,8 +3850,8 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 MIT License
 
 Used by:
-- vello_common 0.0.9 (https://github.com/linebender/vello)
-- vello_cpu 0.0.9 (https://github.com/linebender/vello)
+- vello_common 0.4.0 (https://github.com/linebender/vello)
+- vello_cpu 0.4.0 (https://github.com/linebender/vello)
 
 Copyright 2020 the Vello Authors
 
@@ -3954,39 +3919,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-- utf8_iter 1.0.4 (https://github.com/hsivonen/utf8_iter)
-
-Copyright Mozilla Foundation
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-================================================================================
-MIT License
-
-Used by:
 - wayland-protocols 0.32.13 (https://github.com/smithay/wayland-rs)
 
 Copyright © 2008-2013 Kristian Høgsberg
@@ -4043,7 +3975,7 @@ THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR I
 MIT License
 
 Used by:
-- epaint_default_fonts 0.35.0 (https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts)
+- epaint_default_fonts 0.38.1 (https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts)
 
 MIT License
 
@@ -4054,6 +3986,35 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License
+
+Used by:
+- tree_magic_mini 3.2.2 (https://github.com/mbrubeck/tree_magic/)
+
+MIT License
+
+Copyright (c) 2017 Aaron Hancock
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 
 ================================================================================
@@ -4194,7 +4155,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-- rfd 0.17.2 (https://github.com/PolyMeilex/rfd)
+- rfd 0.18.0 (https://github.com/PolyMeilex/rfd)
 
 MIT License
 
@@ -4269,7 +4230,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-- rfd 0.17.2 (https://github.com/PolyMeilex/rfd)
+- rfd 0.18.0 (https://github.com/PolyMeilex/rfd)
 
 MIT License
 
@@ -4298,7 +4259,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-- arboard 3.6.1 (https://github.com/1Password/arboard)
+- arboard 3.7.0 (https://github.com/1Password/arboard)
 
 MIT License
 
@@ -4385,14 +4346,15 @@ SOFTWARE.
 MIT License
 
 Used by:
-- naga 29.0.4 (https://github.com/gfx-rs/wgpu)
-- wgpu-core-deps-apple 29.0.4 (https://github.com/gfx-rs/wgpu)
-- wgpu-core-deps-windows-linux-android 29.0.4 (https://github.com/gfx-rs/wgpu)
-- wgpu-core 29.0.4 (https://github.com/gfx-rs/wgpu)
-- wgpu-hal 29.0.4 (https://github.com/gfx-rs/wgpu)
-- wgpu-naga-bridge 29.0.4 (https://github.com/gfx-rs/wgpu)
-- wgpu-types 29.0.4 (https://github.com/gfx-rs/wgpu)
-- wgpu 29.0.4 (https://github.com/gfx-rs/wgpu)
+- naga-types 30.0.2 (https://github.com/gfx-rs/wgpu)
+- naga 30.0.2 (https://github.com/gfx-rs/wgpu)
+- wgpu-core-deps-apple 30.0.2 (https://github.com/gfx-rs/wgpu)
+- wgpu-core-deps-windows-linux-android 30.0.2 (https://github.com/gfx-rs/wgpu)
+- wgpu-core 30.0.2 (https://github.com/gfx-rs/wgpu)
+- wgpu-hal 30.0.2 (https://github.com/gfx-rs/wgpu)
+- wgpu-naga-bridge 30.0.2 (https://github.com/gfx-rs/wgpu)
+- wgpu-types 30.0.2 (https://github.com/gfx-rs/wgpu)
+- wgpu 30.0.2 (https://github.com/gfx-rs/wgpu)
 
 MIT License
 
@@ -4421,30 +4383,25 @@ SOFTWARE.
 MIT License
 
 Used by:
-- sculpt-lite 0.2.2 (https://github.com/kaufmann-dev/sculpt-lite)
-- accesskit 0.24.1 (https://github.com/AccessKit/accesskit)
-- accesskit_atspi_common 0.18.1 (https://github.com/AccessKit/accesskit)
-- accesskit_consumer 0.35.0 (https://github.com/AccessKit/accesskit)
-- accesskit_consumer 0.36.0 (https://github.com/AccessKit/accesskit)
-- accesskit_consumer 0.38.0 (https://github.com/AccessKit/accesskit)
-- accesskit_macos 0.26.3 (https://github.com/AccessKit/accesskit)
-- accesskit_unix 0.21.1 (https://github.com/AccessKit/accesskit)
-- accesskit_windows 0.32.1 (https://github.com/AccessKit/accesskit)
+- sculpt-lite 0.4.0 (https://github.com/kaufmann-dev/sculpt-lite)
+- accesskit 0.25.2 (https://github.com/AccessKit/accesskit)
+- accesskit_atspi_common 0.21.2 (https://github.com/AccessKit/accesskit)
+- accesskit_consumer 0.39.3 (https://github.com/AccessKit/accesskit)
+- accesskit_macos 0.27.3 (https://github.com/AccessKit/accesskit)
+- accesskit_unix 0.24.2 (https://github.com/AccessKit/accesskit)
+- accesskit_windows 0.35.3 (https://github.com/AccessKit/accesskit)
 - block2 0.5.1 (https://github.com/madsmtm/objc2)
 - block2 0.6.2 (https://github.com/madsmtm/objc2)
 - dispatch2 0.3.1 (https://github.com/madsmtm/objc2)
 - dispatch 0.2.0 (http://github.com/SSheldon/rust-dispatch)
 - dpi 0.1.2 (https://github.com/rust-windowing/winit)
-- ecolor 0.35.0 (https://github.com/emilk/egui)
-- eframe 0.35.0 (https://github.com/emilk/egui/tree/main/crates/eframe)
-- egui-wgpu 0.35.0 (https://github.com/emilk/egui/tree/main/crates/egui-wgpu)
-- egui-winit 0.35.0 (https://github.com/emilk/egui/tree/main/crates/egui-winit)
-- egui 0.35.0 (https://github.com/emilk/egui)
-- emath 0.35.0 (https://github.com/emilk/egui/tree/main/crates/emath)
-- epaint 0.35.0 (https://github.com/emilk/egui/tree/main/crates/epaint)
-- gpu-descriptor-types 0.2.0 (https://github.com/zakarumych/gpu-descriptor)
-- gpu-descriptor 0.3.2 (https://github.com/zakarumych/gpu-descriptor)
-- harfrust 0.7.0 (https://github.com/harfbuzz/harfrust)
+- ecolor 0.38.1 (https://github.com/emilk/egui)
+- eframe 0.38.1 (https://github.com/emilk/egui/tree/main/crates/eframe)
+- egui-wgpu 0.38.1 (https://github.com/emilk/egui/tree/main/crates/egui-wgpu)
+- egui-winit 0.38.1 (https://github.com/emilk/egui/tree/main/crates/egui-winit)
+- egui 0.38.1 (https://github.com/emilk/egui)
+- emath 0.38.1 (https://github.com/emilk/egui/tree/main/crates/emath)
+- epaint 0.38.1 (https://github.com/emilk/egui/tree/main/crates/epaint)
 - libm 0.2.16 (https://github.com/rust-lang/compiler-builtins)
 - objc-sys 0.3.5 (https://github.com/madsmtm/objc2)
 - objc2-app-kit 0.2.2 (https://github.com/madsmtm/objc2)
@@ -4456,8 +4413,9 @@ Used by:
 - objc2-foundation 0.3.2 (https://github.com/madsmtm/objc2)
 - objc2-metal 0.3.2 (https://github.com/madsmtm/objc2)
 - objc2-quartz-core 0.3.2 (https://github.com/madsmtm/objc2)
+- objc2-uniform-type-identifiers 0.3.2 (https://github.com/madsmtm/objc2)
 - objc2 0.5.2 (https://github.com/madsmtm/objc2)
-- objc2 0.6.4 (https://github.com/madsmtm/objc2)
+- objc2 0.6.5 (https://github.com/madsmtm/objc2)
 - profiling 1.0.18 (https://github.com/aclysma/profiling)
 - siphasher 1.0.3 (https://github.com/jedisct1/rust-siphash)
 - type-map 0.5.1 (https://github.com/kardeiz/type-map)
@@ -4472,16 +4430,12 @@ Used by:
 - windows-strings 0.5.1 (https://github.com/microsoft/windows-rs)
 - windows-sys 0.52.0 (https://github.com/microsoft/windows-rs)
 - windows-sys 0.59.0 (https://github.com/microsoft/windows-rs)
-- windows-sys 0.60.2 (https://github.com/microsoft/windows-rs)
 - windows-sys 0.61.2 (https://github.com/microsoft/windows-rs)
 - windows-targets 0.52.6 (https://github.com/microsoft/windows-rs)
-- windows-targets 0.53.5 (https://github.com/microsoft/windows-rs)
 - windows-threading 0.2.1 (https://github.com/microsoft/windows-rs)
 - windows 0.62.2 (https://github.com/microsoft/windows-rs)
 - windows_x86_64_gnu 0.52.6 (https://github.com/microsoft/windows-rs)
-- windows_x86_64_gnu 0.53.1 (https://github.com/microsoft/windows-rs)
 - windows_x86_64_msvc 0.52.6 (https://github.com/microsoft/windows-rs)
-- windows_x86_64_msvc 0.53.1 (https://github.com/microsoft/windows-rs)
 
 MIT License
 
@@ -4764,7 +4718,6 @@ Used by:
 - atomic-waker 1.1.2 (https://github.com/smol-rs/atomic-waker)
 - blocking 1.6.2 (https://github.com/smol-rs/blocking)
 - concurrent-queue 2.5.0 (https://github.com/smol-rs/concurrent-queue)
-- displaydoc 0.2.6 (https://github.com/yaahc/displaydoc)
 - endi 1.1.1 (https://github.com/zeenix/endi)
 - event-listener-strategy 0.5.4 (https://github.com/smol-rs/event-listener-strategy)
 - event-listener 5.4.1 (https://github.com/smol-rs/event-listener)
@@ -4792,6 +4745,7 @@ Used by:
 - serde_repr 0.1.20 (https://github.com/dtolnay/serde-repr)
 - smol_str 0.2.2 (https://github.com/rust-analyzer/smol_str)
 - syn 2.0.119 (https://github.com/dtolnay/syn)
+- syn 3.0.10 (https://github.com/dtolnay/syn)
 - thiserror-impl 1.0.69 (https://github.com/dtolnay/thiserror)
 - thiserror-impl 2.0.18 (https://github.com/dtolnay/thiserror)
 - thiserror 1.0.69 (https://github.com/dtolnay/thiserror)
@@ -4800,7 +4754,7 @@ Used by:
 - x11-dl 2.21.0 (https://github.com/AltF02/x11-rs.git)
 - zbus-lockstep-macros 0.5.2 (https://github.com/luukvanderduim/zbus-lockstep)
 - zbus-lockstep 0.5.2 (https://github.com/luukvanderduim/zbus-lockstep)
-- zvariant_utils 3.5.0 (https://github.com/z-galaxy/zbus/)
+- zvariant_utils 4.2.0 (https://github.com/z-galaxy/zbus/)
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -5001,10 +4955,10 @@ SOFTWARE.
 MIT License
 
 Used by:
-- phf 0.13.1 (https://github.com/rust-phf/rust-phf)
-- phf_generator 0.13.1 (https://github.com/rust-phf/rust-phf)
-- phf_macros 0.13.1 (https://github.com/rust-phf/rust-phf)
-- phf_shared 0.13.1 (https://github.com/rust-phf/rust-phf)
+- phf 0.14.0 (https://github.com/rust-phf/rust-phf)
+- phf_generator 0.14.0 (https://github.com/rust-phf/rust-phf)
+- phf_macros 0.14.0 (https://github.com/rust-phf/rust-phf)
+- phf_shared 0.14.0 (https://github.com/rust-phf/rust-phf)
 
 The MIT License (MIT)
 
@@ -5087,41 +5041,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-
-
-================================================================================
-MIT License
-
-Used by:
-- webbrowser 1.2.1 (https://github.com/amodm/webbrowser-rs)
-
-The MIT License (MIT)
-
-Copyright (c) 2015-2022 Amod Malviya
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 
 ================================================================================
@@ -5251,6 +5170,36 @@ SOFTWARE.
 MIT License
 
 Used by:
+- harfrust 0.15.0 (https://github.com/harfbuzz/harfrust)
+
+The MIT License (MIT)
+
+Copyright (c) HarfBuzz developers
+Copyright (c) 2020 Yevhenii Reizner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+MIT License
+
+Used by:
 - weezl 0.1.12 (https://github.com/image-rs/weezl)
 
 The MIT License (MIT)
@@ -5275,6 +5224,33 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+
+
+================================================================================
+MIT License
+
+Used by:
+- os_pipe 1.2.4 (https://github.com/oconnor663/os_pipe.rs)
+
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 
 ================================================================================
@@ -5339,7 +5315,7 @@ THE SOFTWARE.
 SIL Open Font License 1.1
 
 Used by:
-- epaint_default_fonts 0.35.0 (https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts)
+- epaint_default_fonts 0.38.1 (https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts)
 
 This Font Software is licensed under the SIL Open Font License,
 Version 1.1.
@@ -5439,7 +5415,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 Ubuntu Font Licence v1.0
 
 Used by:
-- epaint_default_fonts 0.35.0 (https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts)
+- epaint_default_fonts 0.38.1 (https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts)
 
 -------------------------------
 UBUNTU FONT LICENCE Version 1.0
@@ -5590,24 +5566,57 @@ authorization of the copyright holder.
 Unicode License v3
 
 Used by:
-- icu_collections 2.2.0 (https://github.com/unicode-org/icu4x)
-- icu_locale_core 2.2.0 (https://github.com/unicode-org/icu4x)
-- icu_normalizer 2.2.0 (https://github.com/unicode-org/icu4x)
-- icu_normalizer_data 2.2.0 (https://github.com/unicode-org/icu4x)
-- icu_properties 2.2.0 (https://github.com/unicode-org/icu4x)
-- icu_properties_data 2.2.0 (https://github.com/unicode-org/icu4x)
-- icu_provider 2.2.0 (https://github.com/unicode-org/icu4x)
-- litemap 0.8.2 (https://github.com/unicode-org/icu4x)
-- potential_utf 0.1.5 (https://github.com/unicode-org/icu4x)
-- tinystr 0.8.3 (https://github.com/unicode-org/icu4x)
-- writeable 0.6.3 (https://github.com/unicode-org/icu4x)
+- unicode-properties 0.1.5 (https://github.com/unicode-rs/unicode-properties)
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+
+================================================================================
+Unicode License v3
+
+Used by:
 - yoke-derive 0.8.2 (https://github.com/unicode-org/icu4x)
 - yoke 0.8.3 (https://github.com/unicode-org/icu4x)
 - zerofrom-derive 0.1.7 (https://github.com/unicode-org/icu4x)
 - zerofrom 0.1.8 (https://github.com/unicode-org/icu4x)
-- zerotrie 0.2.4 (https://github.com/unicode-org/icu4x)
-- zerovec-derive 0.11.3 (https://github.com/unicode-org/icu4x)
-- zerovec 0.11.6 (https://github.com/unicode-org/icu4x)
 
 UNICODE LICENSE V3
 
@@ -5683,4 +5692,3 @@ the following restrictions:
     misrepresented as being the original software.
 
 3. This notice may not be removed or altered from any source distribution.
-
