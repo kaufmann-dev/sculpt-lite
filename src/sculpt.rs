@@ -9,6 +9,8 @@ use crate::{
     mesh::{Mesh, RayHit, VertexTraversalScratch},
 };
 
+const BLOCKED_WARNING: &str = "Stopped where the brush would fold or collapse triangles; smooth the area or voxel-remesh the mesh";
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SculptTool {
     Grab,
@@ -68,6 +70,12 @@ impl SculptTool {
             Self::Mask => "Paint protection that limits the effect of sculpting tools.",
             Self::Shrink => "Aggressively smooth and shrink the surface without removing polygons.",
         }
+    }
+
+    /// Whether inverting the brush changes what the tool does.
+    #[must_use]
+    pub const fn can_invert(self) -> bool {
+        !matches!(self, Self::Grab | Self::Smooth | Self::Shrink)
     }
 }
 
@@ -294,7 +302,7 @@ pub struct SculptEngine {
     traversal: VertexTraversalScratch,
     source_positions: HashMap<u32, Vec3>,
     updated_vertices: Vec<u32>,
-    error: Option<String>,
+    blocked: bool,
     sample_committed: bool,
 }
 
@@ -317,7 +325,7 @@ impl SculptEngine {
         self.traversal = VertexTraversalScratch::default();
         self.source_positions = HashMap::new();
         self.updated_vertices = Vec::new();
-        self.error = None;
+        self.blocked = false;
         self.sample_committed = false;
     }
 
@@ -336,7 +344,7 @@ impl SculptEngine {
             grab: None,
         });
         self.updated_vertices.clear();
-        self.error = None;
+        self.blocked = false;
         self.sample_committed = false;
     }
 
@@ -414,13 +422,13 @@ impl SculptEngine {
                 }
             }
         }
-        if vertices.is_empty() {
-            return false;
-        }
         let warning = density_warning(mesh, &passes, settings.radius);
         let stroke = self.active.as_mut().expect("active stroke checked above");
         stroke.density_checked = true;
         stroke.warning = warning;
+        if vertices.is_empty() {
+            return false;
+        }
         stroke.grab = Some(GrabState {
             vertices,
             desired_delta: Vec3::ZERO,
@@ -488,10 +496,8 @@ impl SculptEngine {
             }
         }
         let Some((candidates, faces)) = accepted else {
-            self.error = Some(
-                "Grab could not find a safe deformation step; move the pointer back toward the anchored region"
-                    .to_owned(),
-            );
+            stroke.warning = Some(BLOCKED_WARNING.to_owned());
+            self.blocked = true;
             return false;
         };
         let mut affected = Vec::with_capacity(candidates.len());
@@ -521,9 +527,10 @@ impl SculptEngine {
         std::mem::take(&mut self.updated_vertices)
     }
 
+    /// Why the latest sample was rejected, if no safe part of it could be applied.
     #[must_use]
-    pub fn take_error(&mut self) -> Option<String> {
-        self.error.take()
+    pub fn blocked_warning(&self) -> Option<&'static str> {
+        self.blocked.then_some(BLOCKED_WARNING)
     }
 
     /// Returns whether the latest completed sample committed an editable change.
@@ -684,10 +691,9 @@ impl SculptEngine {
             }
         }
         let Some((accepted_scale, candidates, faces)) = accepted else {
-            self.error = Some(
-                "Sculpt sample rejected an invalid local mesh update; no safe partial step was available"
-                    .to_owned(),
-            );
+            let stroke = self.active.as_mut().expect("active stroke checked above");
+            stroke.warning = Some(BLOCKED_WARNING.to_owned());
+            self.blocked = true;
             return false;
         };
         let stroke = self.active.as_mut().expect("active stroke checked above");
@@ -750,7 +756,7 @@ impl SculptEngine {
 
     fn clear_step_outputs(&mut self) {
         self.updated_vertices.clear();
-        self.error = None;
+        self.blocked = false;
         self.sample_committed = false;
     }
 
@@ -1281,7 +1287,13 @@ fn density_warning(mesh: &Mesh, passes: &[PreparedPass], radius: f32) -> Option<
     let mut edges = HashSet::new();
     let mut lengths = Vec::new();
     for pass in passes {
-        for &vertex in &pass.vertices {
+        // A brush smaller than the triangle below it reaches no vertices at all.
+        let seed = mesh.triangles.get(pass.sample.seed_triangle as usize);
+        let vertices = match seed {
+            Some(seed) if pass.vertices.is_empty() => seed.as_slice(),
+            _ => &pass.vertices,
+        };
+        for &vertex in vertices {
             let Some(neighbors) = mesh.topology.vertex_neighbors.get(vertex as usize) else {
                 continue;
             };
@@ -2345,7 +2357,7 @@ mod tests {
         assert_ne!(mesh.positions, before_positions);
         assert_eq!(mesh.normals, before_normals);
         assert!(!engine.take_updated_vertices().is_empty());
-        assert!(engine.take_error().is_none());
+        assert!(engine.blocked_warning().is_none());
         assert!(!engine.end_stroke(&mesh).edit.is_empty());
     }
 
@@ -2460,6 +2472,44 @@ mod tests {
         let outcome = engine.end_stroke(&mesh);
         assert!(outcome.warning.is_some());
         assert!(!outcome.edit.is_empty());
+    }
+
+    #[test]
+    fn a_brush_that_reaches_no_vertex_still_explains_itself() {
+        let mut mesh = grid();
+        let mut settings = test_settings();
+        settings.radius = 0.05;
+        let center = Vec3::new(0.6, 0.3, 0.0);
+        let seed = mesh.nearest_triangle(center).unwrap();
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(&mesh);
+        assert!(!engine.apply_sample(
+            &mut mesh,
+            SculptTool::Draw,
+            &settings,
+            sample(center, seed),
+            DabKind::Spatial,
+        ));
+        assert!(engine.end_stroke(&mesh).warning.is_some());
+
+        engine.begin_stroke(&mesh);
+        assert!(!engine.anchor_grab(&mesh, &settings, sample(center, seed)));
+        assert!(engine.end_stroke(&mesh).warning.is_some());
+    }
+
+    #[test]
+    fn a_blocked_grab_warns_and_recovers() {
+        let mut mesh = grid();
+        let mut settings = test_settings();
+        settings.radius = 0.9;
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(&mesh);
+        assert!(engine.anchor_grab(&mesh, &settings, sample(Vec3::ZERO, 0)));
+        assert!(!engine.apply_grab_delta(&mut mesh, Vec3::X * 100.0, 1.0));
+        assert!(engine.blocked_warning().is_some());
+        assert!(engine.apply_grab_delta(&mut mesh, Vec3::X * -99.9, 1.0));
+        assert!(engine.blocked_warning().is_none());
+        assert!(engine.end_stroke(&mesh).warning.is_some());
     }
 
     #[test]

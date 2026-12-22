@@ -784,16 +784,17 @@ fn active_tool_text(tool: SculptTool, brush_invert: bool, modifiers: Modifiers) 
     } else {
         effective.label().to_owned()
     };
-    if brush_invert ^ modifiers.ctrl {
+    if effective.can_invert() && brush_invert ^ modifiers.ctrl {
         text.push_str(" · inverted");
     }
     text
 }
 
 fn brush_cursor_color(tool: SculptTool, brush_invert: bool, modifiers: Modifiers) -> Color32 {
-    if brush_invert ^ modifiers.ctrl {
+    let effective = effective_tool(tool, modifiers);
+    if effective.can_invert() && brush_invert ^ modifiers.ctrl {
         Color32::from_rgb(238, 128, 92)
-    } else if effective_tool(tool, modifiers) != tool {
+    } else if effective != tool {
         Color32::from_rgb(166, 132, 245)
     } else {
         Color32::from_rgb(115, 205, 255)
@@ -3630,8 +3631,8 @@ if Button::new("Voxel remesh", Kind::Secondary)
     fn consume_sculpt_step(&mut self, changed: bool, geometry_changed: bool) {
         let committed = self.sculpt.take_sample_committed();
         let updated_vertices = self.sculpt.take_updated_vertices();
-        if let Some(error) = self.sculpt.take_error() {
-            self.error = Some(error);
+        if let Some(warning) = self.sculpt.blocked_warning() {
+            self.status = warning.to_owned();
         }
         if committed && let Some(document) = self.document.as_mut() {
             document.dirty = true;
@@ -4277,7 +4278,7 @@ mod tests {
                 false,
                 Modifiers::SHIFT.plus(Modifiers::CTRL)
             ),
-            "Smooth · temporary · inverted"
+            "Smooth · temporary"
         );
         assert_eq!(
             active_tool_text(SculptTool::Mask, false, Modifiers::SHIFT),
@@ -4374,7 +4375,7 @@ mod tests {
                 false,
                 Modifiers::SHIFT.plus(Modifiers::CTRL)
             ),
-            inverted
+            smooth
         );
         assert_eq!(
             brush_cursor_color(SculptTool::Mask, false, Modifiers::SHIFT),
