@@ -1,8 +1,4 @@
-use std::{
-    any::Any,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::atomic::{AtomicU8, Ordering},
-};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use glam::Vec3;
 use hashbrown::HashMap;
@@ -84,8 +80,6 @@ pub(crate) enum VoxelRemeshError {
     RayContainmentQueryFailed,
     #[error("ray containment remained ambiguous after two deterministic fallback rays")]
     AmbiguousContainment,
-    #[error("voxel extraction panicked: {message}")]
-    ExtractionPanicked { message: String },
     #[error("voxel extraction failed: {status}")]
     ExtractionFailed { status: String },
     #[error("voxel extraction produced an empty mesh")]
@@ -155,19 +149,13 @@ pub(crate) fn voxel_remesh(
     let grid = extraction_grid(source, settings)?;
     let query_failure = AtomicU8::new(QUERY_OK);
 
-    let extraction = catch_unwind(AssertUnwindSafe(|| {
-        let manifold = Manifold::level_set(
-            |point| signed_distance(source, point, &query_failure),
-            grid.bounds,
-            grid.voxel_size,
-        );
-        let status = manifold.status();
-        let mesh = manifold.get_mesh_gl(-1);
-        (status, mesh)
-    }))
-    .map_err(|payload| VoxelRemeshError::ExtractionPanicked {
-        message: panic_payload_message(payload),
-    })?;
+    let manifold = Manifold::level_set(
+        |point| signed_distance(source, point, &query_failure),
+        grid.bounds,
+        grid.voxel_size,
+    );
+    let status = manifold.status();
+    let extracted = manifold.get_mesh_gl(-1);
 
     match query_failure.load(Ordering::SeqCst) {
         QUERY_OK => {}
@@ -177,7 +165,6 @@ pub(crate) fn voxel_remesh(
         _ => return Err(VoxelRemeshError::RayContainmentQueryFailed),
     }
 
-    let (status, extracted) = extraction;
     if status != ManifoldError::NoError {
         return Err(VoxelRemeshError::ExtractionFailed {
             status: status.to_str().to_owned(),
@@ -187,8 +174,11 @@ pub(crate) fn voxel_remesh(
         return Err(VoxelRemeshError::EmptyOutput);
     }
     if extracted.num_prop < 3
-        || extracted.vert_properties.len() % extracted.num_prop as usize != 0
-        || extracted.tri_verts.len() % 3 != 0
+        || !extracted
+            .vert_properties
+            .len()
+            .is_multiple_of(extracted.num_prop as usize)
+        || !extracted.tri_verts.len().is_multiple_of(3)
     {
         return Err(VoxelRemeshError::InvalidOutputLayout);
     }
@@ -381,16 +371,6 @@ fn unambiguous_parity(intersections: crate::mesh::RayIntersectionCount) -> Optio
 
 fn record_query_failure(failure: &AtomicU8, code: u8) {
     let _ = failure.compare_exchange(QUERY_OK, code, Ordering::SeqCst, Ordering::SeqCst);
-}
-
-fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic payload".to_owned()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
