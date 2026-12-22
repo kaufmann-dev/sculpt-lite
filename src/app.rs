@@ -1586,6 +1586,7 @@ impl SculptLiteApp {
                     }
                     Err(error) => {
                         self.pending_action = after;
+                        self.status = "Export failed; the changes are not saved".to_owned();
                         self.error =
                             Some(format!("Could not export {}\n\n{error}", path.display()));
                     }
@@ -1970,6 +1971,17 @@ impl SculptLiteApp {
             (FileDialogTask::Export { after, .. }, Ok(Some(mut path))) => {
                 if path.extension().is_none() {
                     path.set_extension("stl");
+                    // The dialog only asked about replacing the name without the extension.
+                    if path.exists() {
+                        self.pending_action = after;
+                        self.status = "Export canceled".to_owned();
+                        self.error = Some(format!(
+                            "{} already exists\n\nTo replace it, export again and enter the \
+                             name with .stl at the end.",
+                            path.display()
+                        ));
+                        return;
+                    }
                 }
                 let pending_after = after.clone();
                 if !self.start_export(path, after, context) {

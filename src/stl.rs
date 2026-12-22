@@ -197,9 +197,10 @@ pub fn save_stl_atomic(path: &Path, mesh: &Mesh) -> Result<(), StlError> {
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary_path, path)?;
+        // The export is complete here. Some network file systems cannot sync a folder.
         #[cfg(unix)]
         if let Ok(directory) = File::open(parent) {
-            directory.sync_all()?;
+            let _ = directory.sync_all();
         }
         Ok(())
     })();
