@@ -12,7 +12,7 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 
-use super::{PendingAction, SculptLiteApp};
+use super::{FileDialogTask, PendingAction, SculptLiteApp};
 use crate::camera::{CameraMode, FlyMovementMode, RotationMode};
 
 const TETRAHEDRON: &str = "solid t
@@ -124,6 +124,25 @@ fn loaded_window_switches_cameras_and_asks_before_discarding() {
     harness.run_steps(3);
     assert!(harness.state().pending_action.is_none());
     assert!(harness.state().document.is_some());
+}
+
+#[test]
+fn export_does_not_replace_a_file_the_dialog_did_not_ask_about() {
+    let mut harness = harness(vec2(1280.0, 800.0));
+    load(&mut harness);
+    let folder = tempfile::tempdir().unwrap();
+    let existing = folder.path().join("model.stl");
+    std::fs::write(&existing, "keep me").unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender.send(Some(folder.path().join("model"))).unwrap();
+    harness.state_mut().file_dialog = Some(FileDialogTask::Export {
+        receiver,
+        after: None,
+    });
+    harness.run_steps(3);
+    assert!(harness.state().background_task.is_none());
+    assert!(harness.state().error.is_some());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
 }
 
 /// Presses the window's close button while the desktop does not draw the window, so only
