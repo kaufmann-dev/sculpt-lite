@@ -19,7 +19,6 @@ manifold-rust = { version = "=0.9.0", features = ["parallel"] }
 pollster = "0.4"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 smallvec = "1.15"
-stl_io = "0.11"
 thiserror = "2"
 wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl"] }
 

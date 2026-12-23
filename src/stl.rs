@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -164,6 +164,25 @@ fn read_binary(
     Ok(())
 }
 
+fn write_binary(writer: &mut impl Write, mesh: &Mesh) -> io::Result<()> {
+    writer.write_all(&[0; BINARY_PREFIX_LEN - 4])?;
+    writer.write_all(&(mesh.triangles.len() as u32).to_le_bytes())?;
+    for triangle in &mesh.triangles {
+        let [a, b, c] = triangle.map(|index| mesh.positions[index as usize]);
+        let normal = (b - a).cross(c - a).normalize_or_zero();
+        // The two attribute bytes at the end stay zero.
+        let mut record = [0; BINARY_TRIANGLE_LEN];
+        let values = [normal, a, b, c]
+            .into_iter()
+            .flat_map(|vector| vector.to_array());
+        for (bytes, value) in record.chunks_exact_mut(4).zip(values) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        writer.write_all(&record)?;
+    }
+    Ok(())
+}
+
 /// Atomically writes a binary STL with normals recomputed from the current face winding.
 ///
 /// The complete file is flushed and synced to a temporary file in the destination directory,
@@ -184,15 +203,7 @@ pub fn save_stl_atomic(path: &Path, mesh: &Mesh) -> Result<(), StlError> {
 
     let result = (|| -> Result<(), io::Error> {
         let mut writer = BufWriter::new(temporary_file);
-        let triangles = mesh.triangles.iter().map(|triangle| {
-            let [a, b, c] = triangle.map(|index| mesh.positions[index as usize]);
-            let normal = (b - a).cross(c - a).normalize_or_zero();
-            stl_io::Triangle {
-                normal: stl_io::Normal::new(normal.to_array()),
-                vertices: [a, b, c].map(|position| stl_io::Vertex::new(position.to_array())),
-            }
-        });
-        stl_io::write_stl(&mut writer, triangles)?;
+        write_binary(&mut writer, mesh)?;
         let file = writer.into_inner().map_err(|error| error.into_error())?;
         file.sync_all()?;
         drop(file);
@@ -252,8 +263,6 @@ fn create_temporary_file(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use tempfile::tempdir;
 
     use super::*;
