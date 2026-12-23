@@ -28,6 +28,7 @@ cargo test --release --bin sculpt-lite resolution_96_remesh_probe -- --ignored -
 
 - `src/app.rs` owns the egui UI, input handling, async native file dialogs (`rfd::AsyncFileDialog` created on the UI thread), exact cached document bounds, per-frame render batching, background mesh jobs, and document lifecycle.
 - `src/theme.rs` owns the design tokens, fonts, and egui style; `src/ui.rs` owns the shared widgets, vector icons, and dialogs. Both follow the design of the sibling app `trislice`. `src/app/ui_tests.rs` renders the UI headlessly without the 3D viewport; `SCULPT_LITE_PICTURES=<folder>` saves the pictures.
+- Size widgets that share a row in an egui side panel with `two_column_item_width` and the row's actual item spacing. A row even slightly wider than the panel widens the panel on every frame until it covers the viewport.
 - `src/mesh.rs` owns validated mesh data, adjacency, normals, and spatial queries; `src/voxel_remesh.rs` builds explicit whole-object manifold replacements; `src/sculpt.rs` applies and validates fixed-topology brush operations; `src/stroke.rs` retains captured input state while scheduling distance- and time-based brush dabs.
 - `src/renderer.rs` and `src/shader.wgsl` own the wgpu viewport; keep CPU/GPU updates revisioned and local, preserve growth headroom within device limits, and avoid blocking the UI thread.
 - `src/history.rs`, `src/camera.rs`, and `src/stl.rs` respectively own local and whole-mesh undo/redo, orbit-camera math, and cross-platform atomic STL I/O.
