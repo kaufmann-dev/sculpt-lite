@@ -19,6 +19,47 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
+  changes:
+    name: Decide what to build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      packages: ${{ steps.decide.outputs.packages }}
+      macos: ${{ steps.decide.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: decide
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          packages=true
+          macos=true
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            if git ls-remote --tags origin "v*" | grep -q "^$GITHUB_SHA"; then
+              # The run for the release tag builds the same commit.
+              packages=false
+              macos=false
+            else
+              # Compare with the last commit that passed, because a newer push cancels the run before it.
+              base=${PR_BASE:-$(gh run list --workflow ci.yml --branch "$GITHUB_REF_NAME" --event push \
+                --status success --limit 1 --json headSha --jq '.[0].headSha // empty')}
+              # Mac runners are scarce, so changes to only docs/ and top-level Markdown files do not use one.
+              if [ -n "$base" ] && git merge-base --is-ancestor "$base" HEAD &&
+                git diff --quiet "$base" HEAD -- . ":(exclude,glob)*.md" ":(exclude)docs"; then
+                macos=false
+              fi
+            fi
+          fi
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+
   lint:
     name: Lint
     runs-on: ubuntu-24.04
@@ -34,6 +75,8 @@ jobs:
 
   linux:
     name: Linux
+    needs: changes
+    if: needs.changes.outputs.packages == 'true'
     # The oldest runner, so that the packages also work with older system libraries.
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -92,6 +135,8 @@ jobs:
 
   macos:
     name: macOS
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -134,6 +179,8 @@ jobs:
 
   windows:
     name: Windows
+    needs: changes
+    if: needs.changes.outputs.packages == 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
