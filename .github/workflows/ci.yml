@@ -217,13 +217,30 @@ jobs:
 
   release:
     name: Publish release
-    if: github.ref_type == 'tag'
+    # When no Mac runner is free, GitHub gives up on the macOS job. The release then goes out without
+    # the disk image, and rerunning the failed jobs adds it. The result of such a job is the
+    # undocumented "abandoned", although the API and the website show "cancelled".
+    if: >-
+      !cancelled() && github.ref_type == 'tag' &&
+      needs.lint.result == 'success' && needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      needs.macos.result != 'failure'
     needs: [lint, linux, macos, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
     steps:
+      - name: Check that an unfinished macOS job never got a runner
+        if: needs.macos.result != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A job that runs into its time limit is also cancelled, but it had a runner.
+          job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "macOS") | "\(.conclusion) runner=\(.runner_name // "")"')
+          echo "$job"
+          test "$job" = "cancelled runner="
       - uses: actions/download-artifact@v8
         with:
           path: release
@@ -232,6 +249,13 @@ jobs:
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          MACOS: ${{ needs.macos.result }}
         run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            if [ "$MACOS" = success ]; then
+              gh release upload "$GITHUB_REF_NAME" release/*.dmg
+            fi
+            exit
+          fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "SculptLite $GITHUB_REF_NAME" \
             --notes "See the [install instructions](https://github.com/$GITHUB_REPOSITORY#install)." release/*

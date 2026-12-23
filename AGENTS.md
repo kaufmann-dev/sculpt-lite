@@ -38,4 +38,4 @@ cargo test --release --bin sculpt-lite resolution_96_remesh_probe -- --ignored -
 
 Installers are built in `.github/workflows/ci.yml` via `cargo-packager` (Windows NSIS `.exe`, macOS universal `.dmg`, Linux `.deb` and `.AppImage`) and `cargo-generate-rpm` (Fedora/RHEL `.rpm`) from metadata in `Cargo.toml`. Keep the application ID `sculpt-lite` consistent across `src/main.rs` and `packaging/sculpt-lite.desktop`. Regenerate `packaging/third-party-licenses.txt` with `cargo about generate -c packaging/about.toml packaging/about.hbs -o packaging/third-party-licenses.txt` whenever dependencies change.
 
-To release, update `version` in `Cargo.toml`, commit on `master`, and push a matching `v<version>` tag only when the user asks to release.
+To release, update `version` in `Cargo.toml`, commit on `master`, and push a matching `v<version>` tag only when the user asks to release. If GitHub has no free Mac runner, the release goes out without the `.dmg`; rerun the failed jobs of that run later to add it.
