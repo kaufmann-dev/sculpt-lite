@@ -458,6 +458,7 @@ struct MeshDocument {
     bounds: Option<MeshBounds>,
     remesh_disabled_reason: Option<String>,
     source_path: PathBuf,
+    /// Whether the geometry has changes that no exported file contains.
     dirty: bool,
 }
 
@@ -1771,9 +1772,12 @@ impl SculptLiteApp {
             .map_or(HistoryAction::Empty, |mesh| self.history.undo(mesh));
         match action {
             HistoryAction::Empty => {}
-            HistoryAction::Local { changed_vertices } => {
+            HistoryAction::Local {
+                changed_vertices,
+                moved,
+            } => {
                 if let Some(document) = self.document.as_mut() {
-                    document.dirty = true;
+                    document.dirty |= moved;
                 }
                 self.upload_vertices_partial(&changed_vertices);
                 self.refresh_document_bounds();
@@ -1796,9 +1800,12 @@ impl SculptLiteApp {
             .map_or(HistoryAction::Empty, |mesh| self.history.redo(mesh));
         match action {
             HistoryAction::Empty => {}
-            HistoryAction::Local { changed_vertices } => {
+            HistoryAction::Local {
+                changed_vertices,
+                moved,
+            } => {
                 if let Some(document) = self.document.as_mut() {
-                    document.dirty = true;
+                    document.dirty |= moved;
                 }
                 self.upload_vertices_partial(&changed_vertices);
                 self.refresh_document_bounds();
@@ -1861,7 +1868,6 @@ impl SculptLiteApp {
                 " (undo memory limit reached)"
             }
         );
-        document.dirty = true;
         self.upload_vertices_partial(&changed_vertices);
     }
 
@@ -3060,9 +3066,6 @@ if Button::new("Voxel remesh", Kind::Secondary)
         let warning = outcome.warning;
         let history_entry = (!outcome.edit.is_empty()).then_some(HistoryEntry::Local(outcome.edit));
         if let Some(history_entry) = history_entry {
-            if let Some(document) = self.document.as_mut() {
-                document.dirty = true;
-            }
             let history_saved = self.history.record(history_entry);
             let base_status = if history_saved {
                 format!("{} stroke", self.tool.label())
@@ -3120,7 +3123,11 @@ if Button::new("Voxel remesh", Kind::Secondary)
         if let Some(warning) = self.sculpt.blocked_warning() {
             self.status = warning.to_owned();
         }
-        if committed && let Some(document) = self.document.as_mut() {
+        // STL cannot store masks, so painting one leaves nothing to export.
+        if committed
+            && geometry_changed
+            && let Some(document) = self.document.as_mut()
+        {
             document.dirty = true;
         }
         if changed {

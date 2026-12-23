@@ -177,6 +177,8 @@ pub enum HistoryAction {
     Empty,
     Local {
         changed_vertices: Vec<u32>,
+        /// Whether vertices moved, and not only their mask changed.
+        moved: bool,
     },
     /// A whole-mesh state that must be rebuilt away from the UI thread.
     ///
@@ -322,8 +324,12 @@ impl History {
                     HistoryDirection::Undo => edit.apply_before(mesh),
                     HistoryDirection::Redo => edit.apply_after(mesh),
                 };
+                let moved = !edit.positions.is_empty();
                 self.push_opposite(direction, StoredEntry::new(HistoryEntry::Local(edit)));
-                HistoryAction::Local { changed_vertices }
+                HistoryAction::Local {
+                    changed_vertices,
+                    moved,
+                }
             }
             HistoryEntry::MeshReplacement(target) => {
                 let transaction_id = self.next_transaction_id;
@@ -571,9 +577,14 @@ mod tests {
         let mut history = History::default();
         assert!(history.record(HistoryEntry::Local(position_edit(before, after))));
 
-        let HistoryAction::Local { changed_vertices } = history.undo(&mut mesh) else {
+        let HistoryAction::Local {
+            changed_vertices,
+            moved,
+        } = history.undo(&mut mesh)
+        else {
             panic!("local undo expected");
         };
+        assert!(moved);
         assert_eq!(mesh.positions[1], before);
         assert_eq!(mesh.triangles, triangles);
         assert!(changed_vertices.contains(&1));

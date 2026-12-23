@@ -13,7 +13,10 @@ use egui_kittest::{
 };
 
 use super::{FileDialogTask, PendingAction, SculptLiteApp};
-use crate::camera::{CameraMode, FlyMovementMode, RotationMode};
+use crate::{
+    camera::{CameraMode, FlyMovementMode, RotationMode},
+    history::{HistoryEntry, LocalEdit, PositionChange},
+};
 
 const TETRAHEDRON: &str = "solid t
 facet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 0 1 0\nvertex 1 0 0\nendloop\nendfacet
@@ -124,6 +127,39 @@ fn loaded_window_switches_cameras_and_asks_before_discarding() {
     harness.run_steps(3);
     assert!(harness.state().pending_action.is_none());
     assert!(harness.state().document.is_some());
+}
+
+#[test]
+fn only_changes_that_an_stl_can_store_count_as_unsaved() {
+    let mut harness = harness(vec2(1280.0, 800.0));
+    load(&mut harness);
+    let context = harness.ctx.clone();
+    let app = harness.state_mut();
+    let dirty = |app: &SculptLiteApp| app.document.as_ref().unwrap().dirty;
+    app.edit_mask(true);
+    assert!(app.history.can_undo());
+    assert!(!dirty(app));
+    app.undo(&context);
+    app.redo(&context);
+    assert!(!dirty(app));
+    app.consume_sculpt_step(true, true);
+    assert!(!dirty(app), "a rejected step changes nothing");
+
+    let mesh = app.document.as_mut().unwrap().mesh.as_mut().unwrap();
+    let before = mesh.positions[0];
+    let after = before - glam::Vec3::splat(0.1);
+    mesh.positions[0] = after;
+    let change = PositionChange {
+        vertex: 0,
+        before,
+        after,
+    };
+    app.history.record(HistoryEntry::Local(LocalEdit::new(
+        vec![change],
+        Vec::new(),
+    )));
+    app.undo(&context);
+    assert!(dirty(app));
 }
 
 #[test]
