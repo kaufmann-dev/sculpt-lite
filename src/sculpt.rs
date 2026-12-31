@@ -21,7 +21,8 @@ const PEAK: f32 = 0.4;
 /// More faces than this are too slow to handle, so brushes stop adding any.
 const FACE_LIMIT: usize = 8_000_000;
 
-/// The most triangles that one dab adds, so that no dab takes long. The next one goes on from there.
+/// The most triangles that one brush sample adds, so that none takes long. The next one goes on
+/// from there.
 /// An even surface needs less than half as many, but a crumpled one has a lot more area.
 const MAX_ADDED_FACES: usize = 16_000;
 
@@ -126,9 +127,18 @@ impl SculptTool {
         }
     }
 
-    /// Whether the back of a thin wall below the brush stays untouched.
-    const fn fades_with_angle(self) -> bool {
-        !matches!(self, Self::Grab | Self::Smooth | Self::Shrink)
+    /// The cosines of the angle to the brush normal between which the effect of the brush sets in.
+    /// This keeps it away from the back of a thin wall.
+    const fn angle_fade(self) -> Option<[f32; 2]> {
+        match self {
+            Self::Grab | Self::Smooth | Self::Shrink => None,
+            // These level the surface, which steep sides cannot follow without folding.
+            Self::Clay | Self::Flatten => Some([0.0, 0.5]),
+            // Steep sides move along with the top. They would be sheared otherwise.
+            Self::Draw | Self::Crease | Self::Inflate | Self::Pinch | Self::Mask => {
+                Some([-0.5, 0.0])
+            }
+        }
     }
 }
 
@@ -266,8 +276,15 @@ struct Guide {
 
 impl Guide {
     fn advance(&mut self, center: Vec3, radius: f32) {
-        let Some(previous) = self.previous_center else {
-            self.previous_center = Some(center);
+        // A pointer that crosses a silhouette continues on another surface.
+        let Some(previous) = self
+            .previous_center
+            .filter(|previous| previous.distance(center) < radius)
+        else {
+            *self = Self {
+                previous_center: Some(center),
+                ..Self::default()
+            };
             return;
         };
         let step = center - previous;
@@ -486,7 +503,7 @@ impl SculptEngine {
         if self.active.is_none() || !sample.is_usable(settings) {
             return false;
         }
-        let samples = self.gather(mesh, SculptTool::Grab, settings, sample);
+        let samples = self.gather(mesh, SculptTool::Grab, settings, sample, face_limit(mesh));
         let mut vertices = Vec::<GrabVertex>::new();
         self.grab_slots
             .assign(std::iter::empty(), mesh.positions.len());
@@ -586,7 +603,7 @@ impl SculptEngine {
         }
     }
 
-    /// Takes the deduplicated vertex IDs changed by the latest brush sample.
+    /// Takes the vertex IDs changed by the latest brush sample. Some can occur several times.
     ///
     /// This includes mask-only edits and is cleared before every sample, so an
     /// empty result always means the latest sample made no editable change.
@@ -602,6 +619,10 @@ impl SculptEngine {
     }
 
     /// Applies one brush sample and returns whether it changed the mesh.
+    ///
+    /// The samples of a stroke are evenly spaced on the screen. On a surface that is seen from the
+    /// side they lie far apart, so further dabs fill the gaps. The more vertices the brush covers,
+    /// the fewer dabs that are, because a large brush would stall otherwise.
     pub fn apply_sample(
         &mut self,
         mesh: &mut Mesh,
@@ -610,11 +631,63 @@ impl SculptEngine {
         sample: BrushSample,
         dab_kind: DabKind,
     ) -> bool {
+        const MAX_DABS: usize = 10;
+        const MAX_MOVED_VERTICES: usize = 60_000;
+
         self.clear_step_outputs();
-        if self.active.is_none() || tool == SculptTool::Grab || !sample.is_usable(settings) {
+        // All dabs of a sample share the limit, or a wide gap would stall the stroke.
+        let face_limit = face_limit(mesh);
+        let Some(stroke) = self.active.as_ref() else {
+            return false;
+        };
+        let Some(start) = stroke.guides[0].previous_center.filter(|_| {
+            dab_kind == DabKind::Spatial && sample.is_usable(settings) && tool != SculptTool::Grab
+        }) else {
+            return self.apply_dab(mesh, tool, settings, sample, dab_kind, face_limit);
+        };
+        let gap = start.distance(sample.center) / settings.radius;
+        let covered = self.passes[0].vertices.len().max(1);
+        let max_dabs = (MAX_MOVED_VERTICES / covered).clamp(1, MAX_DABS);
+        let dabs = (gap / (sample.spacing * 1.5))
+            .ceil()
+            .clamp(1.0, max_dabs as f32);
+        if dabs == 1.0 || gap >= 1.0 {
+            return self.apply_dab(mesh, tool, settings, sample, dab_kind, face_limit);
+        }
+        let mut updated_vertices = Vec::new();
+        for step in 1..=dabs as u32 {
+            let on_line = start.lerp(sample.center, step as f32 / dabs);
+            let Some(closest) = mesh.closest_surface_point(on_line) else {
+                continue;
+            };
+            let dab = BrushSample {
+                center: closest.point,
+                seed_triangle: closest.triangle,
+                spacing: gap / dabs,
+                ..sample
+            };
+            self.apply_dab(mesh, tool, settings, dab, dab_kind, face_limit);
+            updated_vertices.append(&mut self.updated_vertices);
+        }
+        self.updated_vertices = updated_vertices;
+        self.sample_committed = !self.updated_vertices.is_empty();
+        self.sample_committed
+    }
+
+    fn apply_dab(
+        &mut self,
+        mesh: &mut Mesh,
+        tool: SculptTool,
+        settings: &BrushSettings,
+        sample: BrushSample,
+        dab_kind: DabKind,
+        face_limit: usize,
+    ) -> bool {
+        self.clear_step_outputs();
+        if tool == SculptTool::Grab || !sample.is_usable(settings) {
             return false;
         }
-        let samples = self.gather(mesh, tool, settings, sample);
+        let samples = self.gather(mesh, tool, settings, sample, face_limit);
         let inverted = tool.can_invert() && settings.invert ^ sample.invert_modifier;
         let capped = dab_kind == DabKind::Spatial
             && tool.can_cap()
@@ -694,6 +767,7 @@ impl SculptEngine {
         tool: SculptTool,
         settings: &BrushSettings,
         sample: BrushSample,
+        face_limit: usize,
     ) -> Samples {
         let stroke = self.active.as_ref().expect("the stroke is active");
         let mut samples = Samples::from_slice(&[sample]);
@@ -709,7 +783,6 @@ impl SculptEngine {
             f32::INFINITY
         };
         let radius = settings.radius;
-        let face_limit = face_limit(mesh);
         // Splitting on one side can add vertices to the other one, so both start again.
         for round in 0.. {
             let mut changed = false;
@@ -855,10 +928,11 @@ impl SculptEngine {
                 influence: settings.strength * sample.pressure.min(1.0) * shape * unmasked,
             }
         });
-        if tool.fades_with_angle() {
+        if let Some([hidden, visible]) = tool.angle_fade() {
             let normal = brush_frame(&locals, sample).normal;
             for local in &mut locals {
-                let facing = (local.normal.dot(normal) * 2.0).clamp(0.0, 1.0);
+                let cosine = local.normal.dot(normal);
+                let facing = ((cosine - hidden) / (visible - hidden)).clamp(0.0, 1.0);
                 local.influence *= facing * facing * (3.0 - 2.0 * facing);
             }
         }
@@ -955,7 +1029,9 @@ impl SculptEngine {
                 repeated(toward_line(&locals[index]) * (direction * 2.5 * rate))
             }),
             SculptTool::Flatten => map_items(locals.len(), |index| {
-                let height = (frame.origin - locals[index].position).dot(frame.normal);
+                let height = (frame.origin - locals[index].position)
+                    .dot(frame.normal)
+                    .clamp(-radius, radius);
                 let height = if inverted {
                     (-height * rate).clamp(-radius * 0.02, radius * 0.02)
                 } else {
@@ -1552,6 +1628,61 @@ mod tests {
                 });
             assert!(low > 0.15 && high < 0.25, "{accumulation:?} {heights:?}");
             assert!(high - low < 0.1 * high, "{accumulation:?} {heights:?}");
+        }
+    }
+
+    #[test]
+    fn wide_gaps_between_samples_are_filled() {
+        // On a surface seen from the side, a step on the screen is a long way on the surface.
+        let settings = settings(SculptTool::Draw, 0.4);
+        let heights = |gap: f32| {
+            let mut mesh = flat(40);
+            let mut engine = SculptEngine::default();
+            engine.begin_stroke(&mesh);
+            for step in 0..=(1.2 / (gap * settings.radius)).round() as u32 {
+                let point = Vec3::new(step as f32 * gap * settings.radius - 0.6, 0.0, 1.0);
+                let hit = mesh.raycast(point, Vec3::NEG_Z).unwrap();
+                let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
+                engine.apply_sample(
+                    &mut mesh,
+                    SculptTool::Draw,
+                    &settings,
+                    sample,
+                    DabKind::Spatial,
+                );
+            }
+            [-0.45, -0.3, -0.15, 0.0, 0.15, 0.3, 0.45].map(|x| height_at(&mesh, x, 0.0))
+        };
+        let expected = heights(DAB_SPACING);
+        for (height, expected) in heights(0.75).into_iter().zip(expected) {
+            assert!((height / expected - 1.0).abs() < 0.1, "{height} {expected}");
+        }
+    }
+
+    #[test]
+    fn a_stroke_that_jumps_to_another_surface_starts_anew_there() {
+        let settings = settings(SculptTool::Pinch, 0.3);
+        let positions = |centers: &[f32]| {
+            let mut mesh = flat(40);
+            let mut engine = SculptEngine::default();
+            engine.begin_stroke(&mesh);
+            for &x in centers {
+                let hit = mesh.raycast(Vec3::new(x, 0.0, 1.0), Vec3::NEG_Z).unwrap();
+                let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
+                engine.apply_sample(
+                    &mut mesh,
+                    SculptTool::Pinch,
+                    &settings,
+                    sample,
+                    DabKind::Spatial,
+                );
+            }
+            mesh.positions
+        };
+        let (jumped, alone) = (positions(&[-1.0, 1.0]), positions(&[1.0]));
+        let untouched = flat(40).positions.len();
+        for (jumped, alone) in jumped[..untouched].iter().zip(&alone) {
+            assert!(alone.x < 0.0 || jumped.distance(*alone) < 1.0e-5);
         }
     }
 
