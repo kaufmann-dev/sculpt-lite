@@ -1,7 +1,12 @@
-use std::{collections::VecDeque, fmt};
+use std::{
+    collections::VecDeque,
+    f32::consts::{FRAC_PI_2, FRAC_PI_4},
+    fmt,
+};
 
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use hashbrown::{HashMap, HashSet};
+use rayon::prelude::*;
 use smallvec::SmallVec;
 use thiserror::Error;
 
@@ -9,6 +14,10 @@ pub type EdgeKey = (u32, u32);
 
 const TRIANGLE_RELATIVE_EPSILON: f32 = 1.0e-12;
 const BVH_LEAF_SIZE: usize = 8;
+/// Edge splits add faces to a leaf until it holds this many, then the leaf is divided.
+const BVH_MAX_LEAF_SIZE: usize = 16;
+/// Work on fewer items than this is faster on one thread.
+pub(crate) const PARALLEL_THRESHOLD: usize = 4_096;
 const RAY_BARYCENTRIC_AMBIGUITY_EPSILON: f64 = 1.0e-10;
 
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -112,37 +121,75 @@ pub struct MeshBvh {
     triangle_leaves: Vec<u32>,
 }
 
-/// Reusable storage for connected brush-region traversals.
-///
-/// Clearing only the vertices touched by the previous traversal keeps brush
-/// selection proportional to the local region instead of the complete mesh.
-#[derive(Debug, Default)]
-pub(crate) struct VertexTraversalScratch {
-    visited: Vec<u8>,
-    touched: Vec<u32>,
-    queue: VecDeque<u32>,
+/// A set of indices that is cleared in constant time, so that local work never depends on the size
+/// of the complete mesh.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Marks {
+    stamps: Vec<u32>,
+    current: u32,
 }
 
-impl VertexTraversalScratch {
-    fn begin(&mut self, vertex_count: usize) {
-        for vertex in self.touched.drain(..) {
-            self.visited[vertex as usize] = 0;
+impl Marks {
+    /// Empties the set and makes room for indices below `len`.
+    pub(crate) fn reset(&mut self, len: usize) {
+        self.current = self.current.wrapping_add(1);
+        if self.current == 0 {
+            self.stamps.fill(0);
+            self.current = 1;
         }
-        if self.visited.len() < vertex_count {
-            self.visited.resize(vertex_count, 0);
-        }
-        self.queue.clear();
+        self.grow(len);
     }
 
-    fn enqueue_once(&mut self, vertex: u32) {
-        let index = vertex as usize;
-        if index >= self.visited.len() || self.visited[index] != 0 {
-            return;
+    /// Makes room for indices below `len` and keeps the content.
+    pub(crate) fn grow(&mut self, len: usize) {
+        if self.stamps.len() < len {
+            self.stamps.resize(len, 0);
         }
-        self.visited[index] = 1;
-        self.touched.push(vertex);
-        self.queue.push_back(vertex);
     }
+
+    /// Adds an index and returns whether it is new.
+    pub(crate) fn insert(&mut self, index: u32) -> bool {
+        let stamp = &mut self.stamps[index as usize];
+        let added = *stamp != self.current;
+        *stamp = self.current;
+        added
+    }
+
+    pub(crate) fn contains(&self, index: u32) -> bool {
+        self.current != 0 && self.stamps.get(index as usize) == Some(&self.current)
+    }
+}
+
+/// Sets reused by the local refresh after a deformation.
+#[derive(Clone, Debug, Default)]
+struct RefreshScratch {
+    faces: Marks,
+    vertices: Marks,
+    nodes: Marks,
+}
+
+/// Faces and edges whose vertex indices changed since the renderer last asked.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TopologyChanges {
+    pub(crate) faces: Vec<u32>,
+    pub(crate) edges: Vec<u32>,
+}
+
+impl TopologyChanges {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.faces.is_empty() && self.edges.is_empty()
+    }
+}
+
+/// One edge divided at its midpoint, with everything needed to take it back or repeat it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeSplit {
+    pub a: u32,
+    pub b: u32,
+    /// The vertex added at the midpoint.
+    pub vertex: u32,
+    /// Every face at the edge, which keeps the side of `a`, and the face added for the side of `b`.
+    pub faces: SmallVec<[(u32, u32); 2]>,
 }
 
 impl Default for MeshBvh {
@@ -164,7 +211,7 @@ struct BvhNode {
     left: u32,
     right: u32,
     leaf: u32,
-    height: i32,
+    depth: u32,
 }
 
 impl Default for BvhNode {
@@ -176,14 +223,14 @@ impl Default for BvhNode {
             left: u32::MAX,
             right: u32::MAX,
             leaf: u32::MAX,
-            height: -1,
+            depth: 0,
         }
     }
 }
 
 impl BvhNode {
     fn is_leaf(self) -> bool {
-        self.height == 0 && self.leaf != u32::MAX
+        self.leaf != u32::MAX
     }
 }
 
@@ -191,25 +238,75 @@ impl BvhNode {
 pub struct MeshTopology {
     pub vertex_neighbors: Vec<SmallVec<[u32; 8]>>,
     pub vertex_triangles: Vec<SmallVec<[u32; 8]>>,
-    pub edge_faces: HashMap<EdgeKey, SmallVec<[u32; 2]>>,
+    pub edges: Vec<EdgeKey>,
+    /// The faces at each entry of `edges`.
+    pub edge_faces: Vec<SmallVec<[u32; 2]>>,
+    edge_indices: HashMap<EdgeKey, u32>,
     pub boundary_vertices: Vec<bool>,
     pub non_manifold_vertices: Vec<bool>,
     pub bvh: MeshBvh,
+    pub(crate) changes: TopologyChanges,
+    refresh: RefreshScratch,
 }
 
 impl MeshTopology {
     pub fn boundary_edge_count(&self) -> usize {
         self.edge_faces
-            .values()
+            .iter()
             .filter(|faces| faces.len() == 1)
             .count()
     }
 
     pub fn non_manifold_edge_count(&self) -> usize {
         self.edge_faces
-            .values()
+            .iter()
             .filter(|faces| faces.len() > 2)
             .count()
+    }
+
+    /// The faces at the edge between two vertices, or none if they are not connected.
+    pub fn faces_at_edge(&self, a: u32, b: u32) -> &[u32] {
+        self.edge_indices
+            .get(&edge_key(a, b))
+            .map_or(&[], |&edge| &self.edge_faces[edge as usize])
+    }
+
+    fn push_edge(&mut self, key: EdgeKey, faces: SmallVec<[u32; 2]>) {
+        let edge = self.edges.len() as u32;
+        self.edges.push(key);
+        self.edge_faces.push(faces);
+        self.edge_indices.insert(key, edge);
+        self.changes.edges.push(edge);
+    }
+
+    /// Removes an edge and moves the last edge into its place.
+    fn remove_edge(&mut self, key: EdgeKey) {
+        let edge = self
+            .edge_indices
+            .remove(&key)
+            .expect("a removed edge exists");
+        self.edges.swap_remove(edge as usize);
+        self.edge_faces.swap_remove(edge as usize);
+        if let Some(&moved) = self.edges.get(edge as usize) {
+            self.edge_indices.insert(moved, edge);
+            self.changes.edges.push(edge);
+        }
+    }
+
+    fn rename_edge(&mut self, from: EdgeKey, to: EdgeKey) -> u32 {
+        let edge = self
+            .edge_indices
+            .remove(&from)
+            .expect("a renamed edge exists");
+        self.edges[edge as usize] = to;
+        self.edge_indices.insert(to, edge);
+        self.changes.edges.push(edge);
+        edge
+    }
+
+    fn replace_edge_face(&mut self, key: EdgeKey, from: u32, to: u32) {
+        let edge = self.edge_indices[&key];
+        replace_item(&mut self.edge_faces[edge as usize], from, to);
     }
 
     pub fn non_manifold_vertex_count(&self) -> usize {
@@ -223,10 +320,12 @@ impl MeshTopology {
         let mut topology = Self {
             vertex_neighbors: vec![SmallVec::new(); positions.len()],
             vertex_triangles: vec![SmallVec::new(); positions.len()],
-            edge_faces: HashMap::with_capacity(triangles.len().saturating_mul(3) / 2),
+            edges: Vec::with_capacity(triangles.len().saturating_mul(3) / 2),
+            edge_faces: Vec::with_capacity(triangles.len().saturating_mul(3) / 2),
+            edge_indices: HashMap::with_capacity(triangles.len().saturating_mul(3) / 2),
             boundary_vertices: vec![false; positions.len()],
             non_manifold_vertices: vec![false; positions.len()],
-            bvh: MeshBvh::default(),
+            ..Self::default()
         };
 
         for (face_index, triangle) in triangles.iter().enumerate() {
@@ -238,11 +337,14 @@ impl MeshTopology {
                 let b = triangle[(edge_index + 1) % 3];
                 topology.vertex_neighbors[a as usize].push(b);
                 topology.vertex_neighbors[b as usize].push(a);
-                topology
-                    .edge_faces
-                    .entry(edge_key(a, b))
-                    .or_default()
-                    .push(face_index as u32);
+                let key = edge_key(a, b);
+                let next = topology.edges.len() as u32;
+                let edge = *topology.edge_indices.entry(key).or_insert(next);
+                if edge == next {
+                    topology.edges.push(key);
+                    topology.edge_faces.push(SmallVec::new());
+                }
+                topology.edge_faces[edge as usize].push(face_index as u32);
             }
         }
 
@@ -251,7 +353,7 @@ impl MeshTopology {
             neighbors.dedup();
         }
 
-        for (&(a, b), faces) in &topology.edge_faces {
+        for (&(a, b), faces) in topology.edges.iter().zip(&topology.edge_faces) {
             match faces.len() {
                 1 => {
                     topology.boundary_vertices[a as usize] = true;
@@ -277,9 +379,7 @@ impl MeshTopology {
             }
             let mut boundary_degree = 0;
             for &neighbor in &topology.vertex_neighbors[vertex] {
-                let key = edge_key(vertex as u32, neighbor);
-                let faces = &topology.edge_faces[&key];
-                if faces.len() == 1 {
+                if topology.faces_at_edge(vertex as u32, neighbor).len() == 1 {
                     boundary_degree += 1;
                 }
             }
@@ -305,7 +405,7 @@ impl MeshTopology {
                     if a != vertex as u32 && b != vertex as u32 {
                         continue;
                     }
-                    let adjacent_faces = &topology.edge_faces[&edge_key(a, b)];
+                    let adjacent_faces = topology.faces_at_edge(a, b);
                     if adjacent_faces.len() == 2 {
                         for &neighbor_face in adjacent_faces {
                             if face_marks[neighbor_face as usize] != mark {
@@ -524,8 +624,9 @@ impl Mesh {
             };
         }
         self.topology = MeshTopology::build(&self.positions, &self.triangles);
-        orient_manifold_faces(&mut self.triangles, &self.topology.edge_faces);
+        orient_manifold_faces(&mut self.triangles, &self.topology);
         self.recompute_normals_without_bvh_refit();
+        self.reserve_for_splits();
 
         report.output_vertices = self.positions.len();
         report.output_triangles = self.triangles.len();
@@ -534,28 +635,56 @@ impl Mesh {
         report
     }
 
-    #[cfg(test)]
-    pub fn recompute_normals(&mut self) {
-        self.recompute_normals_without_bvh_refit();
-        self.topology.bvh.refit(&self.positions, &self.triangles);
+    /// Makes room for a fourth more triangles. Without it, the first split of a large mesh would
+    /// have to move all of it in memory in the middle of a stroke.
+    fn reserve_for_splits(&mut self) {
+        let vertices = self.positions.len() / 4;
+        let faces = self.triangles.len() / 4;
+        let edges = self.topology.edges.len() / 4;
+        self.positions.reserve(vertices);
+        self.normals.reserve(vertices);
+        self.mask.reserve(vertices);
+        self.triangles.reserve(faces);
+        let topology = &mut self.topology;
+        topology.vertex_neighbors.reserve(vertices);
+        topology.vertex_triangles.reserve(vertices);
+        topology.boundary_vertices.reserve(vertices);
+        topology.non_manifold_vertices.reserve(vertices);
+        topology.edges.reserve(edges);
+        topology.edge_faces.reserve(edges);
+        topology.edge_indices.reserve(edges);
+        topology.bvh.nodes.reserve(faces / 2);
+        topology.bvh.leaf_faces.reserve(faces / 4);
+        topology.bvh.triangle_leaves.reserve(faces);
+        let refresh = &mut topology.refresh;
+        refresh.vertices.grow(self.positions.capacity());
+        refresh.faces.grow(self.triangles.capacity());
+        refresh.nodes.grow(topology.bvh.nodes.capacity());
     }
 
     fn recompute_normals_without_bvh_refit(&mut self) {
-        self.normals.clear();
-        self.normals.resize(self.positions.len(), Vec3::ZERO);
-        for &triangle in &self.triangles {
-            let [a, b, c] = triangle.map(|index| self.positions[index as usize]);
-            let weighted_normal = (b - a).cross(c - a);
-            if !weighted_normal.is_finite() {
-                continue;
-            }
-            for vertex in triangle {
-                self.normals[vertex as usize] += weighted_normal;
-            }
-        }
-        for normal in &mut self.normals {
-            *normal = normal.try_normalize().unwrap_or(Vec3::ZERO);
-        }
+        self.normals = (0..self.positions.len() as u32)
+            .into_par_iter()
+            .map(|vertex| self.vertex_normal(vertex))
+            .collect();
+    }
+
+    /// The average of the surrounding face normals, weighted by the angle of each face at the
+    /// vertex. Splitting an edge does not change these weights, so it does not change the shading.
+    fn vertex_normal(&self, vertex: u32) -> Vec3 {
+        self.topology.vertex_triangles[vertex as usize]
+            .iter()
+            .map(|&face| {
+                let triangle = self.triangles[face as usize];
+                corner_normal(
+                    triangle.map(|index| self.positions[index as usize]),
+                    triangle,
+                    vertex,
+                )
+            })
+            .sum::<Vec3>()
+            .try_normalize()
+            .unwrap_or(Vec3::ZERO)
     }
 
     /// Recomputes only normals and BVH branches touched by moved vertices.
@@ -563,92 +692,282 @@ impl Mesh {
     /// Returns the complete set of vertices whose render normals changed, so
     /// the renderer can issue compact partial vertex-buffer writes.
     pub fn update_deformed_vertices(&mut self, moved_vertices: &[u32]) -> Vec<u32> {
-        let mut affected_faces = moved_vertices
-            .iter()
-            .filter_map(|&vertex| self.topology.vertex_triangles.get(vertex as usize))
-            .flat_map(|faces| faces.iter().copied())
-            .collect::<Vec<_>>();
-        affected_faces.sort_unstable();
-        affected_faces.dedup();
-        self.update_deformed_faces(&affected_faces)
+        let faces = self.faces_around(moved_vertices);
+        self.update_deformed_faces(&faces)
+    }
+
+    /// Every face with a corner in `vertices`, once.
+    pub(crate) fn faces_around(&mut self, vertices: &[u32]) -> Vec<u32> {
+        let topology = &mut self.topology;
+        let marks = &mut topology.refresh.faces;
+        marks.reset(self.triangles.len());
+        let mut faces = Vec::with_capacity(vertices.len() * 2 + 8);
+        for &vertex in vertices {
+            for &face in topology
+                .vertex_triangles
+                .get(vertex as usize)
+                .into_iter()
+                .flatten()
+            {
+                if marks.insert(face) {
+                    faces.push(face);
+                }
+            }
+        }
+        faces
     }
 
     pub(crate) fn update_deformed_faces(&mut self, affected_faces: &[u32]) -> Vec<u32> {
         if affected_faces.is_empty() {
             return Vec::new();
         }
-
-        let mut normal_vertices = affected_faces
-            .iter()
-            .filter_map(|&face| self.triangles.get(face as usize))
-            .flat_map(|triangle| triangle.iter().copied())
-            .collect::<Vec<_>>();
-        normal_vertices.sort_unstable();
-        normal_vertices.dedup();
-
-        for &vertex in &normal_vertices {
-            let Some(normal) = self.normals.get_mut(vertex as usize) else {
-                continue;
-            };
-            *normal = self.topology.vertex_triangles[vertex as usize]
-                .iter()
-                .filter_map(|&face| self.triangles.get(face as usize))
-                .map(|&triangle| triangle_cross(&self.positions, triangle))
-                .sum::<Vec3>()
-                .try_normalize()
-                .unwrap_or(Vec3::ZERO);
+        let marks = &mut self.topology.refresh.vertices;
+        marks.reset(self.positions.len());
+        let mut vertices = Vec::with_capacity(affected_faces.len());
+        for &face in affected_faces {
+            for vertex in self.triangles[face as usize] {
+                if marks.insert(vertex) {
+                    vertices.push(vertex);
+                }
+            }
         }
-        self.topology
-            .bvh
-            .refit_triangles(&self.positions, &self.triangles, affected_faces);
-        normal_vertices
+
+        if vertices.len() < PARALLEL_THRESHOLD {
+            for &vertex in &vertices {
+                self.normals[vertex as usize] = self.vertex_normal(vertex);
+            }
+        } else {
+            let normals = vertices
+                .par_iter()
+                .map(|&vertex| self.vertex_normal(vertex))
+                .collect::<Vec<_>>();
+            for (&vertex, normal) in vertices.iter().zip(normals) {
+                self.normals[vertex as usize] = normal;
+            }
+        }
+        self.topology.bvh.refit_triangles(
+            &self.positions,
+            &self.triangles,
+            affected_faces,
+            &mut self.topology.refresh.nodes,
+        );
+        vertices
     }
 
-    /// Checks sparse candidate positions before they are installed.
+    /// Divides an edge at its midpoint without changing the shape of the surface.
     ///
-    /// Fixed-topology brushes use this to reject non-finite positions, collapsed
-    /// triangles, and face inversions without mutating the editable mesh first.
-    pub(crate) fn validated_deformation_candidates(
-        &self,
-        candidates: &HashMap<u32, Vec3>,
-    ) -> Option<Vec<u32>> {
-        let mut affected_faces = Vec::new();
-        for (&vertex, &position) in candidates {
-            let index = vertex as usize;
-            if self.positions.get(index).is_none() || !position.is_finite() {
-                return None;
-            }
-            let faces = self.topology.vertex_triangles.get(index)?;
-            for &face in faces {
-                let triangle = self.triangles.get(face as usize)?;
-                if !triangle.contains(&vertex) {
-                    return None;
-                }
-                affected_faces.push(face);
-            }
+    /// Returns nothing if the coordinates are too coarse for a vertex between the two ends.
+    pub(crate) fn split_edge(&mut self, a: u32, b: u32) -> Option<EdgeSplit> {
+        let (a, b) = edge_key(a, b);
+        let (start, end) = (self.positions[a as usize], self.positions[b as usize]);
+        let middle = start.midpoint(end);
+        if middle == start || middle == end {
+            return None;
         }
-        affected_faces.sort_unstable();
-        affected_faces.dedup();
-        if affected_faces.iter().all(|&face| {
-            let triangle = self.triangles[face as usize];
-            let before = triangle.map(|vertex| self.positions[vertex as usize]);
-            let after = triangle.map(|vertex| {
-                candidates
-                    .get(&vertex)
-                    .copied()
-                    .unwrap_or(self.positions[vertex as usize])
+        let faces = self.topology.faces_at_edge(a, b);
+        let stays_valid = !faces.is_empty()
+            && faces.iter().all(|&face| {
+                let triangle = self.triangles[face as usize];
+                let corners = triangle.map(|index| self.positions[index as usize]);
+                let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+                [a, b].into_iter().all(|replaced| {
+                    let half: [Vec3; 3] = std::array::from_fn(|corner| {
+                        if triangle[corner] == replaced {
+                            middle
+                        } else {
+                            corners[corner]
+                        }
+                    });
+                    positions_form_valid_triangle(half)
+                        && (half[1] - half[0]).cross(half[2] - half[0]).dot(normal) > 0.0
+                })
             });
-            if !positions_form_valid_triangle(after) {
-                return false;
-            }
-            let before_cross = (before[1] - before[0]).cross(before[2] - before[0]);
-            let after_cross = (after[1] - after[0]).cross(after[2] - after[0]);
-            before_cross.dot(after_cross) > 0.0
-        }) {
-            Some(affected_faces)
-        } else {
-            None
+        if !stays_valid || self.positions.len() >= u32::MAX as usize {
+            return None;
         }
+        let first_face = self.triangles.len() as u32;
+        let split = EdgeSplit {
+            a,
+            b,
+            vertex: self.positions.len() as u32,
+            faces: faces.iter().copied().zip(first_face..).collect(),
+        };
+        self.apply_split(&split);
+        Some(split)
+    }
+
+    /// Performs a split that was valid before, in its original order.
+    pub(crate) fn apply_split(&mut self, split: &EdgeSplit) {
+        let &EdgeSplit { a, b, vertex, .. } = split;
+        debug_assert_eq!(vertex as usize, self.positions.len());
+        let (a_index, b_index) = (a as usize, b as usize);
+        self.positions
+            .push(self.positions[a_index].midpoint(self.positions[b_index]));
+        self.mask
+            .push((self.mask[a_index] + self.mask[b_index]) * 0.5);
+
+        let topology = &mut self.topology;
+        let mut neighbors = SmallVec::<[u32; 8]>::from_slice(&[a, b]);
+        let mut faces = SmallVec::<[u32; 8]>::new();
+        replace_item(&mut topology.vertex_neighbors[a_index], b, vertex);
+        replace_item(&mut topology.vertex_neighbors[b_index], a, vertex);
+        let edge = topology.rename_edge((a, b), edge_key(a, vertex));
+        debug_assert_eq!(topology.edge_faces[edge as usize].len(), split.faces.len());
+        topology.push_edge(
+            edge_key(vertex, b),
+            split.faces.iter().map(|&(_, added)| added).collect(),
+        );
+        for &(face, added) in &split.faces {
+            let triangle = self.triangles[face as usize];
+            let opposite = triangle
+                .into_iter()
+                .find(|&corner| corner != a && corner != b)
+                .expect("a face has a corner opposite to its edge");
+            self.triangles[face as usize] =
+                triangle.map(|corner| if corner == b { vertex } else { corner });
+            debug_assert_eq!(added as usize, self.triangles.len());
+            self.triangles
+                .push(triangle.map(|corner| if corner == a { vertex } else { corner }));
+
+            replace_item(&mut topology.vertex_triangles[b_index], face, added);
+            topology.vertex_triangles[opposite as usize].push(added);
+            topology.vertex_neighbors[opposite as usize].push(vertex);
+            faces.extend([face, added]);
+            neighbors.push(opposite);
+            topology.replace_edge_face(edge_key(b, opposite), face, added);
+            topology.push_edge(
+                edge_key(vertex, opposite),
+                SmallVec::from_slice(&[face, added]),
+            );
+            topology.changes.faces.extend([face, added]);
+            topology
+                .bvh
+                .add_face(&self.positions, &self.triangles, face);
+        }
+        topology.vertex_neighbors.push(neighbors);
+        topology.vertex_triangles.push(faces);
+        topology.boundary_vertices.push(split.faces.len() == 1);
+        topology.non_manifold_vertices.push(split.faces.len() > 2);
+        let normal = self.vertex_normal(vertex);
+        self.normals.push(normal);
+    }
+
+    /// Takes back the latest split that is still in the mesh. The caller refreshes the normals and
+    /// bounds of the remaining faces, because their corners may have moved since.
+    pub(crate) fn revert_split(&mut self, split: &EdgeSplit) {
+        let &EdgeSplit { a, b, vertex, .. } = split;
+        debug_assert_eq!(vertex as usize + 1, self.positions.len());
+        let topology = &mut self.topology;
+        for &(face, added) in split.faces.iter().rev() {
+            debug_assert_eq!(added as usize + 1, self.triangles.len());
+            let triangle = self.triangles[face as usize];
+            let opposite = triangle
+                .into_iter()
+                .find(|&corner| corner != a && corner != vertex)
+                .expect("a face has a corner opposite to its edge");
+            self.triangles[face as usize] =
+                triangle.map(|corner| if corner == vertex { b } else { corner });
+            self.triangles.pop();
+
+            replace_item(&mut topology.vertex_triangles[b as usize], added, face);
+            topology.vertex_triangles[opposite as usize].retain(|item| *item != added);
+            topology.vertex_neighbors[opposite as usize].retain(|item| *item != vertex);
+            topology.remove_edge(edge_key(vertex, opposite));
+            topology.replace_edge_face(edge_key(b, opposite), added, face);
+            topology.changes.faces.push(face);
+            topology.bvh.remove_last_face();
+        }
+        topology.remove_edge(edge_key(vertex, b));
+        topology.rename_edge(edge_key(a, vertex), (a, b));
+        replace_item(&mut topology.vertex_neighbors[a as usize], vertex, b);
+        replace_item(&mut topology.vertex_neighbors[b as usize], vertex, a);
+        topology.vertex_neighbors.pop();
+        topology.vertex_triangles.pop();
+        topology.boundary_vertices.pop();
+        topology.non_manifold_vertices.pop();
+        self.positions.pop();
+        self.mask.pop();
+        self.normals.pop();
+    }
+
+    /// Splits edges longer than `target` until no face that is connected to `faces` and lies in the
+    /// region has one, and appends the splits to `splits`.
+    ///
+    /// Only the longest edge of a face is ever split (Rivara's bisection), which keeps the smallest
+    /// angle of every new triangle above half of the original one. That can also split faces just
+    /// outside the region. It stops early when the mesh reaches `face_limit`.
+    pub(crate) fn refine_region(
+        &mut self,
+        in_region: impl Fn(&Self, u32) -> bool,
+        target: f32,
+        faces: &mut Vec<u32>,
+        face_limit: usize,
+        splits: &mut Vec<EdgeSplit>,
+    ) {
+        let target_squared = target * target;
+        while let Some(face) = faces.pop() {
+            let triangle = self.triangles[face as usize];
+            if self.longest_edge(face).0 <= target_squared || !in_region(self, face) {
+                continue;
+            }
+            loop {
+                if self.triangles.len() >= face_limit {
+                    return;
+                }
+                let own_edge = self.longest_edge(face).1;
+                let edge = self.terminal_edge(face);
+                let Some(split) = self.split_edge(edge.0, edge.1) else {
+                    break;
+                };
+                for &(kept, added) in &split.faces {
+                    faces.extend([kept, added]);
+                }
+                splits.push(split);
+                if edge == own_edge {
+                    // The faces across the remaining edges may be coarse, too.
+                    for (a, b) in triangle_edges(triangle) {
+                        faces.extend_from_slice(self.topology.faces_at_edge(a, b));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn face_touches_sphere(&self, face: u32, center: Vec3, radius: f32) -> bool {
+        let corners = self.triangles[face as usize].map(|index| self.positions[index as usize]);
+        let (closest, _) = closest_point_on_triangle(center, corners);
+        closest.distance_squared(center) < radius * radius
+    }
+
+    /// Follows ever longer edges from face to face until one is the longest of all its faces.
+    fn terminal_edge(&self, mut face: u32) -> EdgeKey {
+        loop {
+            let longest = self.longest_edge(face);
+            let &[first, second] = self.topology.faces_at_edge(longest.1.0, longest.1.1) else {
+                return longest.1;
+            };
+            let across = if first == face { second } else { first };
+            if self.longest_edge(across).1 == longest.1 {
+                return longest.1;
+            }
+            face = across;
+        }
+    }
+
+    /// The squared length and key of the longest edge. The key decides between equal lengths, so
+    /// that neighboring faces always agree on an order.
+    fn longest_edge(&self, face: u32) -> (f32, EdgeKey) {
+        triangle_edges(self.triangles[face as usize])
+            .map(|(a, b)| {
+                let (a, b) = edge_key(a, b);
+                let length =
+                    self.positions[a as usize].distance_squared(self.positions[b as usize]);
+                (length, (a, b))
+            })
+            .into_iter()
+            .max_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)))
+            .expect("a triangle has three edges")
     }
 
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
@@ -718,59 +1037,67 @@ impl Mesh {
         ))
     }
 
-    pub(crate) fn connected_front_facing_vertices(
+    /// Collects the vertices inside a sphere that are connected to a face at its center, and the
+    /// faces among them that have an edge longer than `coarse_length`.
+    pub(crate) fn connected_vertices(
         &self,
         seed_triangle: u32,
         center: Vec3,
         radius: f32,
-        view_direction: Vec3,
-        scratch: &mut VertexTraversalScratch,
-        result: &mut Vec<u32>,
-    ) {
-        result.clear();
+        coarse_length: f32,
+        marks: &mut Marks,
+        vertices: &mut Vec<u32>,
+    ) -> Vec<u32> {
+        let mut coarse_faces = Vec::new();
+        vertices.clear();
         let Some(seed) = self.triangles.get(seed_triangle as usize) else {
-            return;
+            return coarse_faces;
         };
-        if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
-            return;
-        }
         let radius_squared = radius * radius;
-        let view_direction = view_direction.try_normalize();
-        let seed_faces_toward_view = view_direction.is_some_and(|view| {
-            let seed_normal = seed
-                .iter()
-                .filter_map(|&vertex| self.normals.get(vertex as usize))
-                .copied()
-                .sum::<Vec3>();
-            seed_normal.dot(view) > 0.0
-        });
-        scratch.begin(self.positions.len());
+        let coarse_squared = coarse_length * coarse_length;
+        marks.reset(self.positions.len());
+        if self.longest_edge(seed_triangle).0 > coarse_squared {
+            coarse_faces.push(seed_triangle);
+        }
         for &vertex in seed {
-            scratch.enqueue_once(vertex);
-        }
-        while let Some(vertex) = scratch.queue.pop_front() {
-            let index = vertex as usize;
-            let position = self.positions[index];
-            if position.distance_squared(center) > radius_squared {
-                continue;
-            }
-            let front_facing = view_direction.is_none_or(|view| {
-                let normal = self.normals[index];
-                normal == Vec3::ZERO
-                    || if seed_faces_toward_view {
-                        normal.dot(view) >= 0.0
-                    } else {
-                        normal.dot(view) <= 0.0
-                    }
-            });
-            if !front_facing {
-                continue;
-            }
-            result.push(vertex);
-            for &neighbor in &self.topology.vertex_neighbors[index] {
-                scratch.enqueue_once(neighbor);
+            if marks.insert(vertex)
+                && self.positions[vertex as usize].distance_squared(center) < radius_squared
+            {
+                vertices.push(vertex);
             }
         }
+        let mut next = 0;
+        while let Some(&vertex) = vertices.get(next) {
+            next += 1;
+            for &neighbor in &self.topology.vertex_neighbors[vertex as usize] {
+                if marks.insert(neighbor)
+                    && self.positions[neighbor as usize].distance_squared(center) < radius_squared
+                {
+                    vertices.push(neighbor);
+                }
+            }
+        }
+        // The work that follows then reads memory in order.
+        vertices.sort_unstable();
+        let is_coarse = |vertex: &u32| {
+            let position = self.positions[*vertex as usize];
+            self.topology.vertex_neighbors[*vertex as usize]
+                .iter()
+                .any(|&neighbor| {
+                    position.distance_squared(self.positions[neighbor as usize]) > coarse_squared
+                })
+        };
+        let coarse_vertices = if coarse_length == f32::INFINITY {
+            Vec::new()
+        } else if vertices.len() < PARALLEL_THRESHOLD {
+            vertices.iter().copied().filter(is_coarse).collect()
+        } else {
+            vertices.par_iter().copied().filter(is_coarse).collect()
+        };
+        for vertex in coarse_vertices {
+            coarse_faces.extend_from_slice(&self.topology.vertex_triangles[vertex as usize]);
+        }
+        coarse_faces
     }
 }
 
@@ -791,7 +1118,7 @@ impl MeshBvh {
             .map(|&triangle| triangle_centroid(positions, triangle))
             .collect::<Vec<_>>();
         let mut faces = (0..triangles.len() as u32).collect::<Vec<_>>();
-        bvh.root = bvh.build_node(positions, triangles, &centroids, &mut faces, u32::MAX);
+        bvh.root = bvh.build_node(positions, triangles, &centroids, &mut faces, u32::MAX, 0);
         bvh
     }
 
@@ -802,6 +1129,7 @@ impl MeshBvh {
         centroids: &[Vec3],
         faces: &mut [u32],
         parent: u32,
+        depth: u32,
     ) -> u32 {
         let node_index = self.allocate_node();
         if faces.len() <= BVH_LEAF_SIZE {
@@ -812,7 +1140,7 @@ impl MeshBvh {
                 max,
                 parent,
                 leaf,
-                height: 0,
+                depth,
                 ..BvhNode::default()
             };
             for &triangle in faces.iter() {
@@ -835,8 +1163,18 @@ impl MeshBvh {
             centroids[left as usize][axis].total_cmp(&centroids[right as usize][axis])
         });
         let (left_faces, right_faces) = faces.split_at_mut(middle);
-        let left = self.build_node(positions, triangles, centroids, left_faces, node_index);
-        let right = self.build_node(positions, triangles, centroids, right_faces, node_index);
+        let next = depth + 1;
+        let left = self.build_node(
+            positions, triangles, centroids, left_faces, node_index, next,
+        );
+        let right = self.build_node(
+            positions,
+            triangles,
+            centroids,
+            right_faces,
+            node_index,
+            next,
+        );
         let left_node = self.nodes[left as usize];
         let right_node = self.nodes[right as usize];
         self.nodes[node_index as usize] = BvhNode {
@@ -846,17 +1184,68 @@ impl MeshBvh {
             left,
             right,
             leaf: u32::MAX,
-            height: 1 + left_node.height.max(right_node.height),
+            depth,
         };
         node_index
     }
 
-    #[cfg(test)]
-    fn refit(&mut self, positions: &[Vec3], triangles: &[[u32; 3]]) {
-        if self.root == u32::MAX || self.triangle_leaves.len() != triangles.len() {
+    /// Puts the last triangle, which is a part of `parent`, into the leaf of `parent`. The bounds
+    /// of that leaf stay valid.
+    fn add_face(&mut self, positions: &[Vec3], triangles: &[[u32; 3]], parent: u32) {
+        let node = self.triangle_leaves[parent as usize];
+        let face = self.triangle_leaves.len() as u32;
+        self.triangle_leaves.push(node);
+        let faces = &mut self.leaf_faces[self.nodes[node as usize].leaf as usize];
+        faces.push(face);
+        if faces.len() <= BVH_MAX_LEAF_SIZE {
             return;
         }
-        self.refit_subtree(self.root, positions, triangles);
+
+        let faces = std::mem::take(faces);
+        let mut ordered = faces
+            .iter()
+            .map(|&face| (triangle_centroid(positions, triangles[face as usize]), face))
+            .collect::<Vec<_>>();
+        let (min, max) = ordered.iter().fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(min, max), &(centroid, _)| (min.min(centroid), max.max(centroid)),
+        );
+        let axis = (max - min).max_position();
+        ordered.sort_by(|left, right| left.0[axis].total_cmp(&right.0[axis]));
+        let split_node = self.nodes[node as usize];
+        let middle = ordered.len() / 2;
+        // The leaf of the divided node stays behind unused.
+        let children = [&ordered[..middle], &ordered[middle..]].map(|part| {
+            let faces = part.iter().map(|&(_, face)| face).collect::<Vec<_>>();
+            let (min, max) = triangle_range_bounds(positions, triangles, &faces);
+            let child = self.allocate_node();
+            for &face in &faces {
+                self.triangle_leaves[face as usize] = child;
+            }
+            let leaf = self.allocate_leaf(faces);
+            self.nodes[child as usize] = BvhNode {
+                min,
+                max,
+                parent: node,
+                leaf,
+                depth: split_node.depth + 1,
+                ..BvhNode::default()
+            };
+            child
+        });
+        let split_node = &mut self.nodes[node as usize];
+        split_node.leaf = u32::MAX;
+        [split_node.left, split_node.right] = children;
+    }
+
+    /// Removes the last triangle. Its leaf may stay behind empty.
+    fn remove_last_face(&mut self) {
+        let node = self
+            .triangle_leaves
+            .pop()
+            .expect("a removed face is in a leaf");
+        let face = self.triangle_leaves.len() as u32;
+        self.leaf_faces[self.nodes[node as usize].leaf as usize].retain(|&item| item != face);
     }
 
     fn refit_triangles(
@@ -864,35 +1253,51 @@ impl MeshBvh {
         positions: &[Vec3],
         triangles: &[[u32; 3]],
         affected_faces: &[u32],
+        marks: &mut Marks,
     ) {
         if affected_faces.is_empty() {
             return;
         }
-        if self.root == u32::MAX || self.triangle_leaves.len() != triangles.len() {
-            *self = Self::build(positions, triangles);
-            return;
-        }
-        let mut dirty_leaves = HashSet::with_capacity(affected_faces.len());
+        marks.reset(self.nodes.len());
+        let mut leaves = Vec::new();
+        // Children lie deeper than their parent, so going up by depth refits every node once.
+        let mut ancestors = Vec::<Vec<u32>>::new();
         for &face in affected_faces {
-            let Some(&leaf) = self.triangle_leaves.get(face as usize) else {
+            let leaf = self.triangle_leaves[face as usize];
+            if !marks.insert(leaf) {
                 continue;
-            };
-            if leaf != u32::MAX {
-                dirty_leaves.insert(leaf);
             }
-        }
-        let mut dirty_ancestors = HashSet::with_capacity(dirty_leaves.len());
-        for &leaf in &dirty_leaves {
-            self.refit_leaf(leaf, positions, triangles);
+            leaves.push(leaf);
             let mut ancestor = self.nodes[leaf as usize].parent;
-            while ancestor != u32::MAX && dirty_ancestors.insert(ancestor) {
-                ancestor = self.nodes[ancestor as usize].parent;
+            while ancestor != u32::MAX && marks.insert(ancestor) {
+                let node = self.nodes[ancestor as usize];
+                let depth = node.depth as usize;
+                if ancestors.len() <= depth {
+                    ancestors.resize_with(depth + 1, Vec::new);
+                }
+                ancestors[depth].push(ancestor);
+                ancestor = node.parent;
             }
         }
-        let mut dirty_ancestors = dirty_ancestors.into_iter().collect::<Vec<_>>();
-        dirty_ancestors.sort_unstable_by_key(|&node| self.nodes[node as usize].height);
-        for node in dirty_ancestors {
-            self.refit_node_from_children(node);
+        let leaf_bounds = |&leaf: &u32| {
+            let faces = &self.leaf_faces[self.nodes[leaf as usize].leaf as usize];
+            triangle_range_bounds(positions, triangles, faces)
+        };
+        let bounds = if affected_faces.len() < PARALLEL_THRESHOLD {
+            leaves.iter().map(leaf_bounds).collect::<Vec<_>>()
+        } else {
+            leaves.par_iter().map(leaf_bounds).collect()
+        };
+        for (&leaf, (min, max)) in leaves.iter().zip(bounds) {
+            self.nodes[leaf as usize].min = min;
+            self.nodes[leaf as usize].max = max;
+        }
+        for &node in ancestors.iter().rev().flatten() {
+            let current = self.nodes[node as usize];
+            let left = self.nodes[current.left as usize];
+            let right = self.nodes[current.right as usize];
+            self.nodes[node as usize].min = left.min.min(right.min);
+            self.nodes[node as usize].max = left.max.max(right.max);
         }
     }
 
@@ -906,55 +1311,6 @@ impl MeshBvh {
         let leaf = self.leaf_faces.len() as u32;
         self.leaf_faces.push(faces);
         leaf
-    }
-
-    #[cfg(test)]
-    fn refit_subtree(
-        &mut self,
-        node: u32,
-        positions: &[Vec3],
-        triangles: &[[u32; 3]],
-    ) -> (Vec3, Vec3, i32) {
-        let current = self.nodes[node as usize];
-        let (min, max, height) = if current.is_leaf() {
-            let (min, max) = triangle_range_bounds(
-                positions,
-                triangles,
-                &self.leaf_faces[current.leaf as usize],
-            );
-            (min, max, 0)
-        } else {
-            let (left_min, left_max, left_height) =
-                self.refit_subtree(current.left, positions, triangles);
-            let (right_min, right_max, right_height) =
-                self.refit_subtree(current.right, positions, triangles);
-            (
-                left_min.min(right_min),
-                left_max.max(right_max),
-                1 + left_height.max(right_height),
-            )
-        };
-        self.nodes[node as usize].min = min;
-        self.nodes[node as usize].max = max;
-        self.nodes[node as usize].height = height;
-        (min, max, height)
-    }
-
-    fn refit_leaf(&mut self, node: u32, positions: &[Vec3], triangles: &[[u32; 3]]) {
-        let leaf = self.nodes[node as usize].leaf;
-        let (min, max) =
-            triangle_range_bounds(positions, triangles, &self.leaf_faces[leaf as usize]);
-        self.nodes[node as usize].min = min;
-        self.nodes[node as usize].max = max;
-    }
-
-    fn refit_node_from_children(&mut self, node: u32) {
-        let current = self.nodes[node as usize];
-        let left = self.nodes[current.left as usize];
-        let right = self.nodes[current.right as usize];
-        self.nodes[node as usize].min = left.min.min(right.min);
-        self.nodes[node as usize].max = left.max.max(right.max);
-        self.nodes[node as usize].height = 1 + left.height.max(right.height);
     }
 
     fn raycast(
@@ -1179,9 +1535,49 @@ fn sorted_triangle(mut triangle: [u32; 3]) -> [u32; 3] {
     triangle
 }
 
-fn triangle_cross(positions: &[Vec3], triangle: [u32; 3]) -> Vec3 {
-    let [a, b, c] = triangle.map(|index| positions[index as usize]);
-    (b - a).cross(c - a)
+fn triangle_edges([a, b, c]: [u32; 3]) -> [(u32, u32); 3] {
+    [(a, b), (b, c), (c, a)]
+}
+
+fn replace_item<A: smallvec::Array<Item = u32>>(items: &mut SmallVec<A>, from: u32, to: u32) {
+    if let Some(item) = items.iter_mut().find(|item| **item == from) {
+        *item = to;
+    }
+}
+
+/// The unit normal of a face, scaled by its angle at one of its corners.
+fn corner_normal(corners: [Vec3; 3], triangle: [u32; 3], vertex: u32) -> Vec3 {
+    // Which corner it is cannot be predicted, so searching for it would be slow.
+    let corner = usize::from(triangle[1] == vertex) + 2 * usize::from(triangle[2] == vertex);
+    let [origin, first, second] =
+        [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 1, 2]][corner & 3].map(|corner| corners[corner]);
+    let (first, second) = (first - origin, second - origin);
+    let cross = first.cross(second);
+    let area = cross.length();
+    if !(area > 0.0 && area.is_finite()) {
+        return Vec3::ZERO;
+    }
+    cross * (corner_angle(area, first.dot(second)) / area)
+}
+
+/// `sine.atan2(cosine)` for a positive sine, to within 0.00001. The normals of a large brush need
+/// hundreds of thousands of these, and the exact function is several times slower.
+fn corner_angle(sine: f32, cosine: f32) -> f32 {
+    let flat = cosine.abs();
+    let ratio = sine.min(flat) / sine.max(flat);
+    let square = ratio * ratio;
+    let polynomial = (((((-0.011_721_2 * square + 0.052_653_32) * square - 0.116_432_87)
+        * square
+        + 0.193_543_46)
+        * square
+        - 0.332_623_47)
+        * square
+        + 0.999_977_26)
+        * ratio;
+    // Selecting by sign instead of branching: the angles of neighboring corners follow no pattern.
+    let steep = (sine - flat).signum();
+    let acute = FRAC_PI_4 + steep * (FRAC_PI_4 - polynomial);
+    FRAC_PI_2 - (FRAC_PI_2 - acute).copysign(cosine)
 }
 
 fn triangle_is_valid(positions: &[Vec3], triangle: [u32; 3]) -> bool {
@@ -1191,7 +1587,7 @@ fn triangle_is_valid(positions: &[Vec3], triangle: [u32; 3]) -> bool {
     positions_form_valid_triangle(triangle.map(|index| positions[index as usize]))
 }
 
-fn positions_form_valid_triangle([a, b, c]: [Vec3; 3]) -> bool {
+pub(crate) fn positions_form_valid_triangle([a, b, c]: [Vec3; 3]) -> bool {
     let ab = b - a;
     let ac = c - a;
     let bc = c - b;
@@ -1206,12 +1602,10 @@ fn positions_form_valid_triangle([a, b, c]: [Vec3; 3]) -> bool {
         && cross_squared > max_edge_squared * max_edge_squared * TRIANGLE_RELATIVE_EPSILON
 }
 
-fn orient_manifold_faces(
-    triangles: &mut [[u32; 3]],
-    edge_faces: &HashMap<EdgeKey, SmallVec<[u32; 2]>>,
-) {
+fn orient_manifold_faces(triangles: &mut [[u32; 3]], topology: &MeshTopology) {
     let mut adjacency = vec![SmallVec::<[(u32, bool); 3]>::new(); triangles.len()];
-    for (&(a, b), occurrences) in edge_faces.iter().filter(|(_, faces)| faces.len() == 2) {
+    let edges = topology.edges.iter().zip(&topology.edge_faces);
+    for (&(a, b), occurrences) in edges.filter(|(_, faces)| faces.len() == 2) {
         let first_face = occurrences[0];
         let second_face = occurrences[1];
         let first_direction = triangle_edge_direction(triangles[first_face as usize], a, b);
@@ -1415,53 +1809,67 @@ fn point_aabb_distance_squared(point: Vec3, min: Vec3, max: Vec3) -> f32 {
 }
 
 // Closest-point regions from Real-Time Collision Detection, Christer Ericson.
-fn closest_point_on_triangle(point: Vec3, [a, b, c]: [Vec3; 3]) -> (Vec3, Vec3) {
+/// Returns the closest point and its barycentric coordinates.
+fn closest_point_on_triangle(point: Vec3, triangle: [Vec3; 3]) -> (Vec3, Vec3) {
+    // Single precision is off by a quarter of the width of a long, thin triangle.
+    let point = point.as_dvec3();
+    let [a, b, c] = triangle.map(Vec3::as_dvec3);
     let ab = b - a;
     let ac = c - a;
     let ap = point - a;
     let d1 = ab.dot(ap);
     let d2 = ac.dot(ap);
     if d1 <= 0.0 && d2 <= 0.0 {
-        return (a, Vec3::X);
+        return (a.as_vec3(), Vec3::X);
     }
 
     let bp = point - b;
     let d3 = ab.dot(bp);
     let d4 = ac.dot(bp);
     if d3 >= 0.0 && d4 <= d3 {
-        return (b, Vec3::Y);
+        return (b.as_vec3(), Vec3::Y);
     }
 
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let v = d1 / (d1 - d3);
-        return (a + ab * v, Vec3::new(1.0 - v, v, 0.0));
+        return (
+            (a + ab * v).as_vec3(),
+            DVec3::new(1.0 - v, v, 0.0).as_vec3(),
+        );
     }
 
     let cp = point - c;
     let d5 = ab.dot(cp);
     let d6 = ac.dot(cp);
     if d6 >= 0.0 && d5 <= d6 {
-        return (c, Vec3::Z);
+        return (c.as_vec3(), Vec3::Z);
     }
 
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let w = d2 / (d2 - d6);
-        return (a + ac * w, Vec3::new(1.0 - w, 0.0, w));
+        return (
+            (a + ac * w).as_vec3(),
+            DVec3::new(1.0 - w, 0.0, w).as_vec3(),
+        );
     }
 
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let edge = c - b;
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return (b + edge * w, Vec3::new(0.0, 1.0 - w, w));
+        return (
+            (b + edge * w).as_vec3(),
+            DVec3::new(0.0, 1.0 - w, w).as_vec3(),
+        );
     }
 
     let denominator = (va + vb + vc).recip();
     let v = vb * denominator;
     let w = vc * denominator;
-    (a + ab * v + ac * w, Vec3::new(1.0 - v - w, v, w))
+    let barycentric = DVec3::new(1.0 - v - w, v, w);
+    ((a + ab * v + ac * w).as_vec3(), barycentric.as_vec3())
 }
 
 #[cfg(test)]
@@ -1470,7 +1878,7 @@ fn point_triangle_distance_squared(point: Vec3, triangle: [Vec3; 3]) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Instant;
 
@@ -1749,16 +2157,6 @@ mod tests {
     }
 
     #[test]
-    fn candidate_validation_accepts_safe_motion_and_rejects_face_inversion() {
-        let mesh = square();
-        let safe = HashMap::from([(2, Vec3::new(1.0, 1.0, 0.25))]);
-        assert!(mesh.validated_deformation_candidates(&safe).is_some());
-
-        let inverted = HashMap::from([(2, Vec3::new(0.0, -2.0, 0.0))]);
-        assert!(mesh.validated_deformation_candidates(&inverted).is_none());
-    }
-
-    #[test]
     fn local_deformation_refresh_matches_full_normals_and_refits_bvh() {
         let mut local = octahedron();
         local.positions[0] = Vec3::new(2.5, 0.2, 0.1);
@@ -1766,7 +2164,7 @@ mod tests {
 
         let mut full = octahedron();
         full.positions[0] = local.positions[0];
-        full.recompute_normals();
+        full.rebuild();
 
         assert!(updated.contains(&0));
         for (local_normal, full_normal) in local.normals.iter().zip(&full.normals) {
@@ -1781,7 +2179,7 @@ mod tests {
     }
 
     #[test]
-    fn connected_front_facing_collection_stays_on_seed_component() {
+    fn connected_collection_stays_on_the_seed_component_and_finds_coarse_faces() {
         let mesh = Mesh::new(
             vec![
                 Vec3::ZERO,
@@ -1794,36 +2192,29 @@ mod tests {
             vec![[0, 1, 2], [3, 5, 4]],
         )
         .unwrap();
-        let mut scratch = VertexTraversalScratch::default();
-        let mut selected = Vec::new();
-        mesh.connected_front_facing_vertices(
-            0,
-            Vec3::new(0.3, 0.3, 0.0),
-            2.0,
-            Vec3::NEG_Z,
-            &mut scratch,
-            &mut selected,
-        );
-        assert_eq!(selected.len(), 3);
-        assert!(selected.iter().all(|&vertex| vertex < 3));
+        let mut marks = Marks::default();
+        let mut vertices = Vec::new();
+        let center = Vec3::new(0.3, 0.3, 0.0);
+        let coarse = mesh.connected_vertices(0, center, 2.0, 2.0, &mut marks, &mut vertices);
+        vertices.sort_unstable();
+        assert_eq!(vertices, [0, 1, 2]);
+        assert!(coarse.is_empty());
+
+        let coarse = mesh.connected_vertices(0, center, 0.1, 0.5, &mut marks, &mut vertices);
+        assert!(vertices.is_empty(), "the brush lies inside of one face");
+        assert_eq!(coarse, [0]);
     }
 
     #[test]
-    fn connected_selection_accepts_consistently_reversed_winding() {
-        let mesh = Mesh::new(vec![Vec3::ZERO, Vec3::X, Vec3::Y], vec![[0, 2, 1]]).unwrap();
-        let mut scratch = VertexTraversalScratch::default();
-        let mut selected = Vec::new();
-        mesh.connected_front_facing_vertices(
-            0,
-            Vec3::splat(0.2),
-            2.0,
-            Vec3::NEG_Z,
-            &mut scratch,
-            &mut selected,
-        );
-        assert_eq!(selected.len(), 3);
-        let hit = mesh.raycast(Vec3::new(0.2, 0.2, 1.0), Vec3::NEG_Z).unwrap();
-        assert!(hit.normal.dot(Vec3::NEG_Z) <= 0.0);
+    fn corner_angles_are_accurate_enough() {
+        for step in 1..3_140 {
+            let angle = step as f32 * 0.001;
+            let approximation = corner_angle(angle.sin() * 3.0, angle.cos() * 3.0);
+            assert!(
+                (approximation - angle).abs() < 2.0e-5,
+                "{angle} {approximation}"
+            );
+        }
     }
 
     #[test]
@@ -1841,6 +2232,204 @@ mod tests {
             (point_triangle_distance_squared(Vec3::new(0.75, 0.75, 0.0), triangle) - 0.125).abs()
                 < 1.0e-6
         );
+    }
+
+    fn cube() -> Mesh {
+        let positions = (0..8)
+            .map(|corner| {
+                Vec3::new(
+                    (corner & 1) as f32,
+                    (corner >> 1 & 1) as f32,
+                    (corner >> 2 & 1) as f32,
+                )
+            })
+            .collect();
+        let quads: [[u32; 4]; 6] = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let triangles = quads
+            .into_iter()
+            .flat_map(|[a, b, c, d]| [[a, b, c], [a, c, d]])
+            .collect();
+        Mesh::new(positions, triangles).unwrap()
+    }
+
+    /// Checks everything that splits update locally against the same data built from scratch.
+    pub(crate) fn assert_consistent(mesh: &Mesh) {
+        mesh.validate().unwrap();
+        let fresh = MeshTopology::build(&mesh.positions, &mesh.triangles);
+        let local = &mesh.topology;
+        let sorted = |lists: &[SmallVec<[u32; 8]>]| {
+            lists
+                .iter()
+                .map(|list| {
+                    let mut list = list.to_vec();
+                    list.sort_unstable();
+                    list
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sorted(&local.vertex_neighbors),
+            sorted(&fresh.vertex_neighbors)
+        );
+        assert_eq!(
+            sorted(&local.vertex_triangles),
+            sorted(&fresh.vertex_triangles)
+        );
+        assert_eq!(local.boundary_vertices, fresh.boundary_vertices);
+        assert_eq!(local.non_manifold_vertices, fresh.non_manifold_vertices);
+        assert_eq!(local.edges.len(), fresh.edges.len());
+        assert_eq!(local.edges.len(), local.edge_indices.len());
+        for (edge, &(a, b)) in local.edges.iter().enumerate() {
+            assert_eq!(local.edge_indices[&(a, b)] as usize, edge);
+            let mut faces = local.edge_faces[edge].to_vec();
+            let mut expected = fresh.faces_at_edge(a, b).to_vec();
+            faces.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(faces, expected);
+        }
+        assert_eq!(local.bvh.triangle_leaves.len(), mesh.triangles.len());
+        for (face, &node) in local.bvh.triangle_leaves.iter().enumerate() {
+            let mut node = local.bvh.nodes[node as usize];
+            assert!(local.bvh.leaf_faces[node.leaf as usize].contains(&(face as u32)));
+            for vertex in mesh.triangles[face] {
+                let position = mesh.positions[vertex as usize];
+                assert!(node.min.cmple(position).all() && node.max.cmpge(position).all());
+            }
+            while node.parent != u32::MAX {
+                let parent = local.bvh.nodes[node.parent as usize];
+                assert!(parent.min.cmple(node.min).all() && parent.max.cmpge(node.max).all());
+                node = parent;
+            }
+        }
+    }
+
+    fn refine(mesh: &mut Mesh, center: Vec3, radius: f32, target: f32) -> Vec<EdgeSplit> {
+        let mut splits = Vec::new();
+        let mut faces = vec![mesh.nearest_triangle(center).unwrap()];
+        let in_region = |mesh: &Mesh, face: u32| mesh.face_touches_sphere(face, center, radius);
+        mesh.refine_region(in_region, target, &mut faces, usize::MAX, &mut splits);
+        splits
+    }
+
+    fn surface_area(mesh: &Mesh) -> f64 {
+        mesh.triangles
+            .iter()
+            .map(|triangle| {
+                let [a, b, c] = triangle.map(|index| mesh.positions[index as usize].as_dvec3());
+                (b - a).cross(c - a).length() * 0.5
+            })
+            .sum()
+    }
+
+    #[test]
+    fn refining_keeps_the_surface_and_adjacency_and_can_be_taken_back() {
+        let open_sliver = Mesh::new(
+            vec![
+                Vec3::ZERO,
+                Vec3::new(100.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.1, 0.0),
+                Vec3::new(100.0, 0.1, 0.0),
+            ],
+            vec![[0, 1, 2], [2, 1, 3]],
+        )
+        .unwrap();
+        let non_manifold = Mesh::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::NEG_Y, Vec3::Z],
+            vec![[0, 1, 2], [1, 0, 3], [0, 1, 4]],
+        )
+        .unwrap();
+        for (mut mesh, center, radius, target) in [
+            (cube(), Vec3::new(0.5, 0.4, 1.0), 0.2, 0.02),
+            (cube(), Vec3::ONE, 0.3, 0.05),
+            (open_sliver, Vec3::new(40.0, 0.05, 0.0), 2.0, 0.17),
+            (non_manifold, Vec3::new(0.5, 0.0, 0.0), 0.3, 0.05),
+        ] {
+            let before = mesh.clone();
+            let area = surface_area(&mesh);
+            let splits = refine(&mut mesh, center, radius, target);
+            assert!(splits.len() > 20);
+            assert_consistent(&mesh);
+            assert!((surface_area(&mesh) - area).abs() < area * 1.0e-6);
+            assert_eq!(
+                mesh.topology.boundary_edge_count() == 0,
+                before.topology.boundary_edge_count() == 0
+            );
+            for vertex in before.positions.len()..mesh.positions.len() {
+                let position = mesh.positions[vertex];
+                let distance = before.closest_surface_point(position).unwrap().distance;
+                assert!(distance < 1.0e-5, "{distance}");
+            }
+            for (face, &triangle) in mesh.triangles.iter().enumerate() {
+                let corners = triangle.map(|index| mesh.positions[index as usize]);
+                let distance = point_triangle_distance_squared(center, corners).sqrt();
+                assert!(
+                    distance >= radius || mesh.longest_edge(face as u32).0 <= target * target,
+                    "a face below the brush is still coarse"
+                );
+            }
+            // A brush never gets more than a bounded number of vertices from splitting.
+            assert!(splits.len() < 4_000, "{}", splits.len());
+
+            let refined = mesh.clone();
+            for split in splits.iter().rev() {
+                mesh.revert_split(split);
+            }
+            assert_eq!(mesh.positions, before.positions);
+            assert_eq!(mesh.triangles, before.triangles);
+            assert_consistent(&{
+                let mut mesh = mesh.clone();
+                let faces = (0..mesh.triangles.len() as u32).collect::<Vec<_>>();
+                mesh.update_deformed_faces(&faces);
+                mesh
+            });
+            for split in &splits {
+                mesh.apply_split(split);
+            }
+            assert_eq!(mesh.positions, refined.positions);
+            assert_eq!(mesh.triangles, refined.triangles);
+        }
+    }
+
+    #[test]
+    fn refining_keeps_triangles_well_shaped_and_normals_unchanged() {
+        let mut mesh = cube();
+        let normals = mesh.normals.clone();
+        refine(&mut mesh, Vec3::ONE, 0.4, 0.03);
+        for (before, after) in normals.iter().zip(&mesh.normals) {
+            assert!(before.abs_diff_eq(*after, 1.0e-5));
+        }
+        for &triangle in &mesh.triangles {
+            for vertex in triangle {
+                let corners = triangle.map(|index| mesh.positions[index as usize]);
+                let angle = corner_normal(corners, triangle, vertex)
+                    .length()
+                    .to_degrees();
+                assert!(angle > 22.0, "{angle}");
+            }
+        }
+    }
+
+    #[test]
+    fn refining_stops_at_the_face_limit_and_at_the_coordinate_precision() {
+        let mut mesh = cube();
+        let mut splits = Vec::new();
+        let center = Vec3::new(0.5, 0.4, 1.0);
+        let in_region = |mesh: &Mesh, face: u32| mesh.face_touches_sphere(face, center, 0.2);
+        mesh.refine_region(in_region, 0.01, &mut vec![2, 3], 40, &mut splits);
+        assert!(mesh.triangles.len() <= 42);
+        assert_consistent(&mesh);
+
+        let far = Vec3::splat(4.0e6);
+        let mut mesh = Mesh::new(vec![far, far + Vec3::X, far + Vec3::Y], vec![[0, 1, 2]]).unwrap();
+        refine(&mut mesh, far, 2.0, 1.0e-3);
+        assert_consistent(&mesh);
     }
 
     #[test]

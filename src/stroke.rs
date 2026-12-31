@@ -92,11 +92,12 @@ impl<T: Copy> StrokeSampler<T> {
         }
     }
 
+    /// Returns the next dab on the path. `spread` widens the spacing, which the dab reports.
     #[must_use]
-    pub fn next_spatial_dab(&mut self) -> Option<StrokePoint<T>> {
+    pub fn next_spatial_dab(&mut self, spread: f32) -> Option<StrokePoint<T>> {
         loop {
             let target = self.pending_path.front().copied()?;
-            let spacing = target.spacing.max(1.0);
+            let spacing = target.spacing.max(1.0) * spread;
             let segment = target.position - self.path_pointer;
             let length = segment.length();
             if length <= f32::EPSILON {
@@ -122,6 +123,7 @@ impl<T: Copy> StrokeSampler<T> {
             return Some(StrokePoint {
                 position: self.path_pointer,
                 pressure: self.path_pressure,
+                spacing,
                 ..target
             });
         }
@@ -211,7 +213,7 @@ mod tests {
 
     fn drain(sampler: &mut StrokeSampler<u8>, limit: usize) -> Vec<StrokePoint<u8>> {
         (0..limit)
-            .map_while(|_| sampler.next_spatial_dab())
+            .map_while(|_| sampler.next_spatial_dab(1.0))
             .collect()
     }
 
@@ -225,6 +227,16 @@ mod tests {
         sampler.enqueue_pointer(Pos2::new(12.0, 0.0), 1.0, Modifiers::NONE, 10.0, 0);
 
         assert_eq!(positions(&drain(&mut sampler, 64)), [[10.0, 0.0]]);
+    }
+
+    #[test]
+    fn spread_dabs_are_further_apart_and_report_it() {
+        let mut sampler = sampler(Pos2::ZERO);
+        sampler.enqueue_pointer(Pos2::new(50.0, 0.0), 1.0, Modifiers::NONE, 10.0, 0);
+        let dab = sampler.next_spatial_dab(2.0).unwrap();
+        assert_eq!((dab.position.x, dab.spacing), (20.0, 20.0));
+        let dab = sampler.next_spatial_dab(1.0).unwrap();
+        assert_eq!((dab.position.x, dab.spacing), (30.0, 10.0));
     }
 
     #[test]
@@ -339,7 +351,7 @@ mod tests {
     fn switching_to_grab_preserves_the_queued_semantic_path() {
         let mut sampler = sampler(Pos2::ZERO);
         sampler.enqueue_pointer(Pos2::new(40.0, 0.0), 1.0, Modifiers::SHIFT, 10.0, 7);
-        assert!(sampler.next_spatial_dab().is_some());
+        assert!(sampler.next_spatial_dab(1.0).is_some());
         assert!(sampler.has_pending_path());
 
         assert_eq!(sampler.consume_grab_delta(Pos2::new(50.0, 0.0), 1.0), None);
@@ -390,7 +402,7 @@ mod tests {
         sampler.enqueue_pointer(Pos2::new(20.0, 0.0), 0.5, Modifiers::NONE, 10.0, 0);
         sampler.enqueue_pointer(Pos2::new(40.0, 0.0), 1.0, Modifiers::NONE, 10.0, 0);
 
-        let first = sampler.next_spatial_dab().unwrap();
+        let first = sampler.next_spatial_dab(1.0).unwrap();
         let queued = drain(&mut sampler, 8);
 
         assert!((first.pressure - 0.25).abs() < 1.0e-6);

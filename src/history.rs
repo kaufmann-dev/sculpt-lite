@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use crate::mesh::{Mesh, MeshError};
+use crate::mesh::{EdgeSplit, Mesh, MeshError};
 
 /// Default memory budget shared by undo and redo entries (512 MiB).
 pub const DEFAULT_HISTORY_BUDGET: usize = 512 * 1024 * 1024;
@@ -28,14 +28,18 @@ pub struct MaskChange {
     pub after: f32,
 }
 
-/// Exact editable values changed by a fixed-topology operation.
+/// Exact editable values changed by a brush stroke or mask command, and the edges it split.
 ///
-/// Changes are sorted by vertex ID. Applying them only refreshes local normals,
-/// BVH branches, and renderer vertices; triangle topology is never rebuilt.
+/// Changes are sorted by vertex ID. Applying them only touches the edited region: normals, BVH
+/// branches, and renderer data are refreshed locally.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalEdit {
     pub positions: Vec<PositionChange>,
     pub masks: Vec<MaskChange>,
+    /// Splits in the order in which they happened.
+    splits: Vec<EdgeSplit>,
+    /// Where the vertices added by `splits` are after the edit.
+    added_positions: Vec<Vec3>,
 }
 
 impl LocalEdit {
@@ -45,18 +49,40 @@ impl LocalEdit {
         masks.retain(|change| change.before != change.after);
         positions.sort_unstable_by_key(|change| change.vertex);
         masks.sort_unstable_by_key(|change| change.vertex);
-        Self { positions, masks }
+        Self {
+            positions,
+            masks,
+            ..Self::default()
+        }
+    }
+
+    /// Adds the splits that happened during the edit. `positions` must only list older vertices.
+    #[must_use]
+    pub fn with_splits(mut self, splits: Vec<EdgeSplit>, mesh: &Mesh) -> Self {
+        self.added_positions = splits
+            .iter()
+            .map(|split| mesh.positions[split.vertex as usize])
+            .collect();
+        self.splits = splits;
+        self
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.positions.is_empty() && self.masks.is_empty()
+        self.positions.is_empty() && self.masks.is_empty() && self.splits.is_empty()
+    }
+
+    /// Whether an exported file would differ.
+    #[must_use]
+    pub fn changes_geometry(&self) -> bool {
+        !self.positions.is_empty() || !self.splits.is_empty()
     }
 
     #[must_use]
     pub fn byte_len(&self) -> usize {
         self.positions.len() * size_of::<PositionChange>()
             + self.masks.len() * size_of::<MaskChange>()
+            + self.splits.len() * (size_of::<EdgeSplit>() + size_of::<Vec3>())
     }
 
     #[must_use]
@@ -70,6 +96,14 @@ impl LocalEdit {
     }
 
     fn apply(&self, mesh: &mut Mesh, after: bool) -> Vec<u32> {
+        if after {
+            for split in &self.splits {
+                mesh.apply_split(split);
+            }
+            for (split, &position) in self.splits.iter().zip(&self.added_positions) {
+                mesh.positions[split.vertex as usize] = position;
+            }
+        }
         let mut moved = Vec::with_capacity(self.positions.len());
         for change in &self.positions {
             let Some(position) = mesh.positions.get_mut(change.vertex as usize) else {
@@ -81,12 +115,20 @@ impl LocalEdit {
                 moved.push(change.vertex);
             }
         }
+        if !after {
+            for split in self.splits.iter().rev() {
+                mesh.revert_split(split);
+            }
+        }
+        // The corners of split faces stand for the added vertices, which may be gone.
+        moved.extend(
+            self.splits
+                .iter()
+                .flat_map(|split| [split.a, split.b, split.vertex])
+                .filter(|&vertex| (vertex as usize) < mesh.positions.len()),
+        );
 
-        let mut changed = if moved.is_empty() {
-            Vec::new()
-        } else {
-            mesh.update_deformed_vertices(&moved)
-        };
+        let mut changed = mesh.update_deformed_vertices(&moved);
         changed.extend(moved);
         for change in &self.masks {
             let Some(mask) = mesh.mask.get_mut(change.vertex as usize) else {
@@ -324,7 +366,7 @@ impl History {
                     HistoryDirection::Undo => edit.apply_before(mesh),
                     HistoryDirection::Redo => edit.apply_after(mesh),
                 };
-                let moved = !edit.positions.is_empty();
+                let moved = edit.changes_geometry();
                 self.push_opposite(direction, StoredEntry::new(HistoryEntry::Local(edit)));
                 HistoryAction::Local {
                     changed_vertices,

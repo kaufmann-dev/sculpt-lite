@@ -6,11 +6,10 @@ use bytemuck::{Pod, Zeroable};
 use eframe::egui::{Color32, PaintCallback, Pos2, Rect, Stroke, Ui};
 use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt as _;
-use glam::Vec3;
 use thiserror::Error;
 
 use crate::camera::CameraFrame;
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, TopologyChanges};
 
 pub const REQUIRED_DEPTH_BITS: u8 = 32;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -97,42 +96,23 @@ impl ViewportRenderer {
         input.install_prepared_mesh(upload);
     }
 
-    /// Refreshes only vertices changed by a sculpt sample. The CPU mirror is
+    /// Refreshes only the vertices, faces, and edges changed since the last call. The CPU mirror is
     /// updated immediately; adjacent indices are coalesced into compact GPU
     /// writes when the viewport callback is prepared.
-    pub fn update_vertices_partial(&self, mesh: &Mesh, changed_vertices: &[u32]) {
-        if changed_vertices.is_empty() {
+    pub fn update_partial(
+        &self,
+        mesh: &Mesh,
+        changed_vertices: &[u32],
+        topology: &TopologyChanges,
+    ) {
+        if changed_vertices.is_empty() && topology.is_empty() {
             return;
         }
         let mut input = self
             .shared
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        if input.mesh.vertices.len() != mesh.positions.len() {
-            input.mesh.vertices = MeshUpload::vertices(&mesh.positions, &mesh.normals, &mesh.mask);
-            input.full_vertex_upload = true;
-            input.dirty_vertices.clear();
-            input.vertex_revision = input.vertex_revision.wrapping_add(1);
-            return;
-        }
-
-        let mut changed = false;
-        for &vertex in changed_vertices {
-            let index = vertex as usize;
-            let Some(position) = mesh.positions.get(index).copied() else {
-                continue;
-            };
-            input.mesh.vertices[index] = MeshUpload::vertex(
-                position,
-                mesh.normals.get(index).copied(),
-                mesh.mask.get(index).copied(),
-            );
-            input.dirty_vertices.push(vertex);
-            changed = true;
-        }
-        if changed {
-            input.vertex_revision = input.vertex_revision.wrapping_add(1);
-        }
+        input.update_partial(mesh, changed_vertices, topology);
     }
 
     /// Updates view and lighting uniforms. Call after camera input and whenever
@@ -193,15 +173,54 @@ struct RenderInput {
     mesh: MeshUpload,
     prepared_gpu: Option<PendingPreparedGpuMesh>,
     camera: CameraUniform,
-    full_vertex_upload: bool,
     dirty_vertices: Vec<u32>,
+    dirty_faces: Vec<u32>,
+    dirty_edges: Vec<u32>,
 }
 
 impl RenderInput {
+    fn update_partial(
+        &mut self,
+        mesh: &Mesh,
+        changed_vertices: &[u32],
+        topology: &TopologyChanges,
+    ) {
+        let known_vertices = self.mesh.vertices.len();
+        self.mesh
+            .vertices
+            .resize(mesh.positions.len(), GpuVertex::default());
+        let added = known_vertices as u32..mesh.positions.len() as u32;
+        for vertex in changed_vertices.iter().copied().chain(added) {
+            let index = vertex as usize;
+            if index < mesh.positions.len() {
+                self.mesh.vertices[index] = MeshUpload::vertex(mesh, index);
+                self.dirty_vertices.push(vertex);
+            }
+        }
+        self.vertex_revision = self.vertex_revision.wrapping_add(1);
+
+        if !topology.is_empty() {
+            replace_changed(
+                &mut self.mesh.triangles,
+                &mesh.triangles,
+                &topology.faces,
+                &mut self.dirty_faces,
+            );
+            replace_changed(
+                &mut self.mesh.edges,
+                &mesh.topology.edges,
+                &topology.edges,
+                &mut self.dirty_edges,
+            );
+            self.topology_revision = self.topology_revision.wrapping_add(1);
+        }
+    }
+
     fn install_prepared_mesh(&mut self, upload: PreparedMeshUpload) {
         self.mesh = upload.mesh;
-        self.full_vertex_upload = false;
         self.dirty_vertices.clear();
+        self.dirty_faces.clear();
+        self.dirty_edges.clear();
         self.vertex_revision = self.vertex_revision.wrapping_add(1);
         self.topology_revision = self.topology_revision.wrapping_add(1);
         self.prepared_gpu = Some(PendingPreparedGpuMesh {
@@ -212,11 +231,27 @@ impl RenderInput {
     }
 }
 
+/// Copies the changed items, which include every item added at the end.
+fn replace_changed<S: Copy, T: From<S> + Zeroable>(
+    mirror: &mut Vec<T>,
+    source: &[S],
+    changed: &[u32],
+    dirty: &mut Vec<u32>,
+) {
+    mirror.resize_with(source.len(), T::zeroed);
+    for &index in changed {
+        if let Some(&item) = source.get(index as usize) {
+            mirror[index as usize] = item.into();
+            dirty.push(index);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MeshUpload {
     vertices: Vec<GpuVertex>,
-    triangle_indices: Vec<u32>,
-    edge_indices: Vec<u32>,
+    triangles: Vec<[u32; 3]>,
+    edges: Vec<[u32; 2]>,
 }
 
 pub(crate) struct PreparedMeshUpload {
@@ -228,8 +263,6 @@ struct PreparedGpuMesh {
     vertices: BufferSlot,
     triangles: BufferSlot,
     edges: BufferSlot,
-    triangle_index_count: u32,
-    edge_index_count: u32,
 }
 
 struct PendingPreparedGpuMesh {
@@ -243,26 +276,9 @@ impl MeshGpuPreparer {
     pub(crate) fn prepare_mesh(&self, mesh: &Mesh) -> PreparedMeshUpload {
         let mesh = MeshUpload::from_mesh(mesh);
         let gpu = PreparedGpuMesh {
-            vertices: BufferSlot::prepared(
-                &self.device,
-                wgpu::BufferUsages::VERTEX,
-                "sculpt viewport vertices",
-                &mesh.vertices,
-            ),
-            triangles: BufferSlot::prepared(
-                &self.device,
-                wgpu::BufferUsages::INDEX,
-                "sculpt viewport triangle indices",
-                &mesh.triangle_indices,
-            ),
-            edges: BufferSlot::prepared(
-                &self.device,
-                wgpu::BufferUsages::INDEX,
-                "sculpt viewport edge indices",
-                &mesh.edge_indices,
-            ),
-            triangle_index_count: index_count(&mesh.triangle_indices),
-            edge_index_count: index_count(&mesh.edge_indices),
+            vertices: BufferSlot::prepared(&self.device, BufferKind::Vertices, &mesh.vertices),
+            triangles: BufferSlot::prepared(&self.device, BufferKind::Triangles, &mesh.triangles),
+            edges: BufferSlot::prepared(&self.device, BufferKind::Edges, &mesh.edges),
         };
         PreparedMeshUpload { mesh, gpu }
     }
@@ -270,63 +286,27 @@ impl MeshGpuPreparer {
 
 impl MeshUpload {
     fn from_mesh(mesh: &Mesh) -> Self {
-        let vertices = Self::vertices(&mesh.positions, &mesh.normals, &mesh.mask);
-        let vertex_count = mesh.positions.len();
-        let mut triangle_indices =
-            Vec::with_capacity(upload_capacity(mesh.triangles.len().saturating_mul(3)));
-        for &[a, b, c] in &mesh.triangles {
-            if [a, b, c]
-                .into_iter()
-                .all(|index| (index as usize) < vertex_count)
-            {
-                triangle_indices.extend_from_slice(&[a, b, c]);
-            }
-        }
-        let edge_count = mesh.topology.edge_faces.len();
-        let mut edge_indices = Vec::with_capacity(upload_capacity(edge_count.saturating_mul(2)));
-        for &(a, b) in mesh.topology.edge_faces.keys() {
-            if (a as usize) < vertex_count && (b as usize) < vertex_count {
-                edge_indices.extend_from_slice(&[a, b]);
-            }
-        }
+        let mut vertices = Vec::with_capacity(upload_capacity(mesh.positions.len()));
+        vertices.extend((0..mesh.positions.len()).map(|index| Self::vertex(mesh, index)));
+        let mut triangles = Vec::with_capacity(upload_capacity(mesh.triangles.len()));
+        triangles.extend_from_slice(&mesh.triangles);
+        let mut edges = Vec::with_capacity(upload_capacity(mesh.topology.edges.len()));
+        edges.extend(mesh.topology.edges.iter().map(|&(a, b)| [a, b]));
         Self {
             vertices,
-            triangle_indices,
-            edge_indices,
+            triangles,
+            edges,
         }
     }
 
-    fn vertices(positions: &[Vec3], normals: &[Vec3], masks: &[f32]) -> Vec<GpuVertex> {
-        let mut vertices = Vec::with_capacity(upload_capacity(positions.len()));
-        for (index, &position) in positions.iter().enumerate() {
-            vertices.push(Self::vertex(
-                position,
-                normals.get(index).copied(),
-                masks.get(index).copied(),
-            ));
-        }
-        vertices
-    }
-
-    fn vertex(position: Vec3, normal: Option<Vec3>, mask: Option<f32>) -> GpuVertex {
-        let normal = normal
-            .filter(|normal| normal.is_finite())
-            .unwrap_or(Vec3::Y);
-        let mask = mask
-            .filter(|mask| mask.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
+    fn vertex(mesh: &Mesh, index: usize) -> GpuVertex {
         GpuVertex {
-            position: position.to_array(),
-            mask,
-            normal: normal.to_array(),
+            position: mesh.positions[index].to_array(),
+            mask: mesh.mask[index],
+            normal: mesh.normals[index].to_array(),
             _padding: 0.0,
         }
     }
-}
-
-fn index_count(indices: &[u32]) -> u32 {
-    u32::try_from(indices.len()).unwrap_or(u32::MAX)
 }
 
 fn upload_capacity(len: usize) -> usize {
@@ -336,20 +316,17 @@ fn upload_capacity(len: usize) -> usize {
     len.saturating_add((len / UPLOAD_GROWTH_DIVISOR).max(MIN_UPLOAD_GROWTH))
 }
 
-fn coalesced_vertex_ranges(
-    dirty_vertices: &mut Vec<u32>,
-    vertex_count: usize,
-) -> Vec<Range<usize>> {
+fn coalesced_ranges(dirty: &mut Vec<u32>, count: usize) -> Vec<Range<usize>> {
     const MAX_UNCHANGED_GAP: u32 = 16;
 
-    dirty_vertices.retain(|&vertex| (vertex as usize) < vertex_count);
-    dirty_vertices.sort_unstable();
-    dirty_vertices.dedup();
+    dirty.retain(|&item| (item as usize) < count);
+    dirty.sort_unstable();
+    dirty.dedup();
     let mut ranges = Vec::<Range<usize>>::new();
-    for &vertex in dirty_vertices.iter() {
-        let index = vertex as usize;
+    for &item in dirty.iter() {
+        let index = item as usize;
         if let Some(last) = ranges.last_mut()
-            && vertex <= (last.end as u32).saturating_add(MAX_UNCHANGED_GAP)
+            && item <= (last.end as u32).saturating_add(MAX_UNCHANGED_GAP)
         {
             last.end = index + 1;
         } else {
@@ -424,8 +401,6 @@ struct ViewportGpu {
     vertices: BufferSlot,
     triangles: BufferSlot,
     edges: BufferSlot,
-    triangle_index_count: u32,
-    edge_index_count: u32,
     vertex_revision: u64,
     topology_revision: u64,
     camera_revision: u64,
@@ -499,74 +474,19 @@ impl ViewportGpu {
             wire_pipeline,
             uniform_buffer,
             uniform_bind_group,
-            vertices: BufferSlot::new(wgpu::BufferUsages::VERTEX),
-            triangles: BufferSlot::new(wgpu::BufferUsages::INDEX),
-            edges: BufferSlot::new(wgpu::BufferUsages::INDEX),
-            triangle_index_count: 0,
-            edge_index_count: 0,
+            vertices: BufferSlot::new(BufferKind::Vertices),
+            triangles: BufferSlot::new(BufferKind::Triangles),
+            edges: BufferSlot::new(BufferKind::Edges),
             vertex_revision: u64::MAX,
             topology_revision: u64::MAX,
             camera_revision: u64::MAX,
         }
     }
 
-    fn upload_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &MeshUpload) {
-        self.vertices
-            .write(device, queue, "sculpt viewport vertices", &mesh.vertices);
-    }
-
-    fn upload_changed_vertices(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        mesh: &MeshUpload,
-        mut dirty_vertices: Vec<u32>,
-    ) {
-        let ranges = coalesced_vertex_ranges(&mut dirty_vertices, mesh.vertices.len());
-        if full_vertex_upload_required::<GpuVertex>(
-            self.vertices.buffer.is_some(),
-            mesh.vertices.len(),
-            self.vertices.capacity,
-            &ranges,
-        ) {
-            self.upload_vertices(device, queue, mesh);
-            return;
-        }
-        let Some(buffer) = &self.vertices.buffer else {
-            return;
-        };
-        for range in ranges {
-            queue.write_buffer(
-                buffer,
-                (range.start * size_of::<GpuVertex>()) as u64,
-                bytemuck::cast_slice(&mesh.vertices[range]),
-            );
-        }
-    }
-
-    fn upload_topology(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &MeshUpload) {
-        self.triangles.write(
-            device,
-            queue,
-            "sculpt viewport triangle indices",
-            &mesh.triangle_indices,
-        );
-        self.edges.write(
-            device,
-            queue,
-            "sculpt viewport edge indices",
-            &mesh.edge_indices,
-        );
-        self.triangle_index_count = index_count(&mesh.triangle_indices);
-        self.edge_index_count = index_count(&mesh.edge_indices);
-    }
-
     fn install_prepared_mesh(&mut self, prepared: PreparedGpuMesh) {
         self.vertices = prepared.vertices;
         self.triangles = prepared.triangles;
         self.edges = prepared.edges;
-        self.triangle_index_count = prepared.triangle_index_count;
-        self.edge_index_count = prepared.edge_index_count;
     }
 }
 
@@ -594,15 +514,15 @@ fn buffer_capacity_fits<T>(element_count: usize, capacity: u64) -> bool {
         .is_some_and(|required| required <= capacity)
 }
 
-fn full_vertex_upload_required<T>(
+fn full_upload_required<T>(
     buffer_available: bool,
-    vertex_count: usize,
+    count: usize,
     capacity: u64,
     ranges: &[Range<usize>],
 ) -> bool {
     !buffer_available
-        || !buffer_capacity_fits::<T>(vertex_count, capacity)
-        || partial_ranges_are_expensive(ranges, vertex_count)
+        || !buffer_capacity_fits::<T>(count, capacity)
+        || partial_ranges_are_expensive(ranges, count)
 }
 
 struct PipelineSpec {
@@ -658,37 +578,60 @@ fn create_pipeline(
     })
 }
 
-struct BufferSlot {
-    usage: wgpu::BufferUsages,
-    buffer: Option<wgpu::Buffer>,
-    capacity: u64,
+#[derive(Clone, Copy)]
+enum BufferKind {
+    Vertices,
+    Triangles,
+    Edges,
 }
 
-impl BufferSlot {
-    fn new(usage: wgpu::BufferUsages) -> Self {
-        Self {
-            usage,
-            buffer: None,
-            capacity: 0,
+impl BufferKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Vertices => "sculpt viewport vertices",
+            Self::Triangles => "sculpt viewport triangle indices",
+            Self::Edges => "sculpt viewport edge indices",
         }
     }
 
-    fn prepared<T: Pod>(
-        device: &wgpu::Device,
-        usage: wgpu::BufferUsages,
-        label: &'static str,
-        values: &[T],
-    ) -> Self {
-        let bytes = bytemuck::cast_slice(values);
+    fn usage(self) -> wgpu::BufferUsages {
+        let usage = match self {
+            Self::Vertices => wgpu::BufferUsages::VERTEX,
+            Self::Triangles | Self::Edges => wgpu::BufferUsages::INDEX,
+        };
+        usage | wgpu::BufferUsages::COPY_DST
+    }
+}
+
+struct BufferSlot {
+    kind: BufferKind,
+    buffer: Option<wgpu::Buffer>,
+    capacity: u64,
+    /// How many of the items in the buffer belong to the mesh.
+    len: usize,
+}
+
+impl BufferSlot {
+    fn new(kind: BufferKind) -> Self {
+        Self {
+            kind,
+            buffer: None,
+            capacity: 0,
+            len: 0,
+        }
+    }
+
+    fn prepared<T: Pod>(device: &wgpu::Device, kind: BufferKind, items: &[T]) -> Self {
+        let bytes = bytemuck::cast_slice(items);
         if bytes.is_empty() {
-            return Self::new(usage);
+            return Self::new(kind);
         }
         let required = bytes.len() as u64;
         let capacity = gpu_buffer_capacity(required, 0, device.limits().max_buffer_size);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
+            label: Some(kind.label()),
             size: capacity,
-            usage: usage | wgpu::BufferUsages::COPY_DST,
+            usage: kind.usage(),
             mapped_at_creation: true,
         });
         {
@@ -700,39 +643,62 @@ impl BufferSlot {
         }
         buffer.unmap();
         Self {
-            usage,
+            kind,
             capacity,
             buffer: Some(buffer),
+            len: items.len(),
         }
     }
 
-    fn write<T: Pod>(
+    /// Brings the buffer up to date after the `dirty` items changed. A buffer that the items have
+    /// outgrown is replaced and written completely.
+    fn write_changed<T: Pod>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        label: &'static str,
-        values: &[T],
+        items: &[T],
+        mut dirty: Vec<u32>,
     ) {
-        let bytes = bytemuck::cast_slice(values);
+        self.len = items.len();
+        let ranges = coalesced_ranges(&mut dirty, items.len());
+        if full_upload_required::<T>(self.buffer.is_some(), items.len(), self.capacity, &ranges) {
+            self.write(device, queue, bytemuck::cast_slice(items));
+            return;
+        }
+        let Some(buffer) = &self.buffer else {
+            return;
+        };
+        for range in ranges {
+            queue.write_buffer(
+                buffer,
+                (range.start * size_of::<T>()) as u64,
+                bytemuck::cast_slice(&items[range]),
+            );
+        }
+    }
+
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-
         let required = bytes.len() as u64;
         if self.buffer.is_none() || required > self.capacity {
             self.capacity =
                 gpu_buffer_capacity(required, self.capacity, device.limits().max_buffer_size);
             self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
+                label: Some(self.kind.label()),
                 size: self.capacity,
-                usage: self.usage | wgpu::BufferUsages::COPY_DST,
+                usage: self.kind.usage(),
                 mapped_at_creation: false,
             }));
         }
-
         if let Some(buffer) = &self.buffer {
             queue.write_buffer(buffer, 0, bytes);
         }
+    }
+
+    fn index_count(&self, indices_per_item: usize) -> u32 {
+        u32::try_from(self.len * indices_per_item).unwrap_or(u32::MAX)
     }
 }
 
@@ -787,19 +753,20 @@ impl egui_wgpu::CallbackTrait for ViewportPaintCallback {
             gpu.vertex_revision = prepared.vertex_revision;
             gpu.topology_revision = prepared.topology_revision;
         }
+        let input = &mut *input;
         if input.vertex_revision != gpu.vertex_revision {
-            let full_upload = input.full_vertex_upload || gpu.vertex_revision == u64::MAX;
-            let dirty_vertices = std::mem::take(&mut input.dirty_vertices);
-            input.full_vertex_upload = false;
-            if full_upload {
-                gpu.upload_vertices(device, queue, &input.mesh);
-            } else {
-                gpu.upload_changed_vertices(device, queue, &input.mesh, dirty_vertices);
-            }
+            let dirty = std::mem::take(&mut input.dirty_vertices);
+            gpu.vertices
+                .write_changed(device, queue, &input.mesh.vertices, dirty);
             gpu.vertex_revision = input.vertex_revision;
         }
         if input.topology_revision != gpu.topology_revision {
-            gpu.upload_topology(device, queue, &input.mesh);
+            let dirty = std::mem::take(&mut input.dirty_faces);
+            gpu.triangles
+                .write_changed(device, queue, &input.mesh.triangles, dirty);
+            let dirty = std::mem::take(&mut input.dirty_edges);
+            gpu.edges
+                .write_changed(device, queue, &input.mesh.edges, dirty);
             gpu.topology_revision = input.topology_revision;
         }
         if input.camera_revision != gpu.camera_revision {
@@ -829,17 +796,17 @@ impl egui_wgpu::CallbackTrait for ViewportPaintCallback {
         render_pass.set_bind_group(0, &gpu.uniform_bind_group, &[]);
         render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        render_pass.draw_indexed(0..gpu.triangle_index_count, 0, 0..1);
+        render_pass.draw_indexed(0..gpu.triangles.index_count(3), 0, 0..1);
 
         if self.wireframe
-            && gpu.edge_index_count > 0
+            && gpu.edges.len > 0
             && let Some(edge_buffer) = &gpu.edges.buffer
         {
             render_pass.set_pipeline(&gpu.wire_pipeline);
             render_pass.set_bind_group(0, &gpu.uniform_bind_group, &[]);
             render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             render_pass.set_index_buffer(edge_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..gpu.edge_index_count, 0, 0..1);
+            render_pass.draw_indexed(0..gpu.edges.index_count(2), 0, 0..1);
         }
     }
 }
@@ -848,6 +815,7 @@ impl egui_wgpu::CallbackTrait for ViewportPaintCallback {
 mod tests {
     use super::*;
     use crate::camera::Camera;
+    use glam::Vec3;
     use hashbrown::HashSet;
     use std::time::Instant;
 
@@ -859,10 +827,11 @@ mod tests {
         )
         .unwrap();
         let upload = MeshUpload::from_mesh(&mesh);
+        assert_eq!(upload.edges.len(), 5);
         let edges = upload
-            .edge_indices
-            .chunks_exact(2)
-            .map(|edge| (edge[0], edge[1]))
+            .edges
+            .iter()
+            .map(|&[a, b]| (a, b))
             .collect::<HashSet<_>>();
 
         assert_eq!(
@@ -872,16 +841,46 @@ mod tests {
     }
 
     #[test]
+    fn splits_and_their_undo_reach_the_renderer_copy() {
+        let mut mesh = Mesh::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ONE],
+            vec![[0, 1, 2], [2, 1, 3]],
+        )
+        .unwrap();
+        let mut input = RenderInput {
+            mesh: MeshUpload::from_mesh(&mesh),
+            ..RenderInput::default()
+        };
+        let matches = |input: &RenderInput, mesh: &Mesh| {
+            let fresh = MeshUpload::from_mesh(mesh);
+            assert_eq!(input.mesh.vertices, fresh.vertices);
+            assert_eq!(input.mesh.triangles, fresh.triangles);
+            assert_eq!(input.mesh.edges, fresh.edges);
+        };
+        let split = mesh.split_edge(1, 2).unwrap();
+        let changes = std::mem::take(&mut mesh.topology.changes);
+        input.update_partial(&mesh, &[], &changes);
+        matches(&input, &mesh);
+        assert_eq!(input.dirty_vertices, [4]);
+
+        mesh.revert_split(&split);
+        let changed = mesh.update_deformed_vertices(&[1, 2]);
+        let changes = std::mem::take(&mut mesh.topology.changes);
+        input.update_partial(&mesh, &changed, &changes);
+        matches(&input, &mesh);
+    }
+
+    #[test]
     fn partial_vertex_ranges_deduplicate_clip_and_coalesce_nearby_writes() {
         let mut dirty = vec![99, 20, 2, 2, 18, 0];
-        let ranges = coalesced_vertex_ranges(&mut dirty, 32);
+        let ranges = coalesced_ranges(&mut dirty, 32);
 
         assert_eq!(dirty, [0, 2, 18, 20]);
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0], 0..21);
 
         let mut separated = vec![1, 25];
-        assert_eq!(coalesced_vertex_ranges(&mut separated, 32), [1..2, 25..26]);
+        assert_eq!(coalesced_ranges(&mut separated, 32), [1..2, 25..26]);
     }
 
     #[test]
@@ -943,11 +942,9 @@ mod tests {
         input.install_prepared_mesh(PreparedMeshUpload {
             mesh: MeshUpload::default(),
             gpu: PreparedGpuMesh {
-                vertices: BufferSlot::new(wgpu::BufferUsages::VERTEX),
-                triangles: BufferSlot::new(wgpu::BufferUsages::INDEX),
-                edges: BufferSlot::new(wgpu::BufferUsages::INDEX),
-                triangle_index_count: 0,
-                edge_index_count: 0,
+                vertices: BufferSlot::new(BufferKind::Vertices),
+                triangles: BufferSlot::new(BufferKind::Triangles),
+                edges: BufferSlot::new(BufferKind::Edges),
             },
         });
         let prepared = input.prepared_gpu.as_ref().unwrap();
@@ -987,13 +984,16 @@ mod tests {
     #[test]
     #[ignore = "release-mode performance envelope"]
     fn half_million_vertex_deformation_pack() {
-        let positions = vec![Vec3::ZERO; 500_000];
-        let normals = vec![Vec3::Z; positions.len()];
-        let masks = vec![0.0; positions.len()];
+        let mesh = Mesh {
+            positions: vec![Vec3::ZERO; 500_000],
+            normals: vec![Vec3::Z; 500_000],
+            mask: vec![0.0; 500_000],
+            ..Mesh::default()
+        };
         let started = Instant::now();
-        let vertices = MeshUpload::vertices(&positions, &normals, &masks);
+        let upload = MeshUpload::from_mesh(&mesh);
         let elapsed = started.elapsed();
-        assert_eq!(vertices.len(), positions.len());
+        assert_eq!(upload.vertices.len(), mesh.positions.len());
         eprintln!("half-million vertex GPU pack: {elapsed:?}");
     }
 }

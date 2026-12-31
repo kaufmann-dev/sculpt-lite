@@ -1,4 +1,5 @@
 use std::{
+    ops::{Index, IndexMut},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
@@ -24,7 +25,8 @@ use crate::{
     mesh::{CleanupReport, Mesh, RayHit},
     renderer::{BrushCursor, MeshGpuPreparer, PreparedMeshUpload, ViewportRenderer},
     sculpt::{
-        Accumulation, BrushSample, BrushSettings, DabKind, SculptEngine, SculptTool, SymmetryAxis,
+        Accumulation, BrushSample, BrushSettings, DAB_SPACING, DabKind, SculptEngine, SculptTool,
+        SymmetryAxis,
     },
     stl::{load_stl, save_stl_atomic},
     stroke::{MAX_DABS_PER_FRAME, StrokeSampler},
@@ -37,18 +39,14 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-struct PointerHit {
-    hit: RayHit,
-    view_direction: Vec3,
-}
-
-#[derive(Clone, Copy)]
 struct PointerDab {
     position: Pos2,
     pressure: f32,
     modifiers: Modifiers,
-    hit: Option<PointerHit>,
+    hit: Option<RayHit>,
     kind: DabKind,
+    /// Distance from the previous dab as a fraction of the radius.
+    spacing: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +66,6 @@ impl GrabTransform {
 struct SculptInput {
     camera: CameraFrame,
     tool: SculptTool,
-    brush: BrushSettings,
     radius_points: f32,
 }
 
@@ -97,7 +94,6 @@ impl StrokeBehavior {
         method: StrokeMethod::Airbrush,
         accumulation: Accumulation::Accumulate,
     };
-    const ALL: [Self; 3] = [Self::CAPPED, Self::ACCUMULATE, Self::AIRBRUSH];
 
     const fn label(self) -> &'static str {
         match self {
@@ -121,57 +117,68 @@ impl StrokeBehavior {
         }
     }
 
-    const fn next(self) -> Self {
-        match self {
-            Self::CAPPED => Self::ACCUMULATE,
-            Self::ACCUMULATE => Self::AIRBRUSH,
-            Self::AIRBRUSH => Self::CAPPED,
-            _ => Self::CAPPED,
+    /// The behaviors that make sense for a tool.
+    fn choices(tool: SculptTool) -> &'static [Self] {
+        const ALL: &[StrokeBehavior] = &[
+            StrokeBehavior::CAPPED,
+            StrokeBehavior::ACCUMULATE,
+            StrokeBehavior::AIRBRUSH,
+        ];
+        if tool.can_cap() { ALL } else { &ALL[1..] }
+    }
+
+    fn next(self, tool: SculptTool) -> Self {
+        let choices = Self::choices(tool);
+        let current = choices.iter().position(|&choice| choice == self);
+        choices[current.map_or(0, |index| (index + 1) % choices.len())]
+    }
+
+    const fn default_for(tool: SculptTool) -> Self {
+        if tool.can_cap() && !matches!(tool, SculptTool::Clay) {
+            Self::CAPPED
+        } else {
+            Self::ACCUMULATE
         }
     }
 }
 
-impl Default for StrokeBehavior {
-    fn default() -> Self {
-        Self::CAPPED
-    }
+/// The brush settings that every tool has for itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ToolSettings {
+    strength: f32,
+    hardness: f32,
+    behavior: StrokeBehavior,
 }
 
 #[derive(Clone, Debug)]
-struct ToolStrokeBehaviors {
-    values: [StrokeBehavior; 10],
-}
+struct AllToolSettings([ToolSettings; SculptTool::ALL.len()]);
 
-impl ToolStrokeBehaviors {
-    fn get(&self, tool: SculptTool) -> StrokeBehavior {
-        self.values[Self::index(tool)]
-    }
-
-    fn set(&mut self, tool: SculptTool, behavior: StrokeBehavior) {
-        self.values[Self::index(tool)] = behavior;
-    }
-
-    const fn index(tool: SculptTool) -> usize {
-        match tool {
-            SculptTool::Grab => 0,
-            SculptTool::Draw => 1,
-            SculptTool::Clay => 2,
-            SculptTool::Crease => 3,
-            SculptTool::Inflate => 4,
-            SculptTool::Smooth => 5,
-            SculptTool::Pinch => 6,
-            SculptTool::Flatten => 7,
-            SculptTool::Mask => 8,
-            SculptTool::Shrink => 9,
-        }
-    }
-}
-
-impl Default for ToolStrokeBehaviors {
+impl Default for AllToolSettings {
     fn default() -> Self {
-        Self {
-            values: [StrokeBehavior::CAPPED; 10],
-        }
+        let mut settings = SculptTool::ALL.map(|tool| {
+            let settings = ToolSettings {
+                strength: tool.default_strength(),
+                hardness: tool.default_hardness(),
+                behavior: StrokeBehavior::default_for(tool),
+            };
+            (tool as usize, settings)
+        });
+        settings.sort_unstable_by_key(|&(index, _)| index);
+        Self(settings.map(|(_, settings)| settings))
+    }
+}
+
+impl Index<SculptTool> for AllToolSettings {
+    type Output = ToolSettings;
+
+    fn index(&self, tool: SculptTool) -> &ToolSettings {
+        &self.0[tool as usize]
+    }
+}
+
+impl IndexMut<SculptTool> for AllToolSettings {
+    fn index_mut(&mut self, tool: SculptTool) -> &mut ToolSettings {
+        &mut self.0[tool as usize]
     }
 }
 
@@ -199,7 +206,8 @@ const MAX_BRUSH_RADIUS_POINTS: f32 = 300.0;
 const DEFAULT_AIRBRUSH_DABS_PER_SECOND: f32 = 10.0;
 const MIN_AIRBRUSH_DABS_PER_SECOND: f32 = 2.0;
 const MAX_AIRBRUSH_DABS_PER_SECOND: f32 = 30.0;
-const BRUSH_SPACING_RADIUS_FRACTION: f32 = 0.15;
+/// How much further apart dabs may get when they take longer than a frame.
+const MAX_DAB_SPREAD: f32 = 2.5;
 const MOUSE_PRESSURE: f32 = 1.0;
 const SCULPT_FRAME_BUDGET: Duration = Duration::from_millis(8);
 const BRUSH_VALUE_STEP: f32 = 0.05;
@@ -706,19 +714,6 @@ fn effective_tool(tool: SculptTool, modifiers: Modifiers) -> SculptTool {
     }
 }
 
-fn stroke_behavior_for_press(
-    behaviors: &ToolStrokeBehaviors,
-    tool: SculptTool,
-    modifiers: Modifiers,
-) -> StrokeBehavior {
-    let effective = effective_tool(tool, modifiers);
-    if effective == SculptTool::Grab {
-        StrokeBehavior::CAPPED
-    } else {
-        behaviors.get(effective)
-    }
-}
-
 fn timed_dabs_enabled(
     behavior: StrokeBehavior,
     effective_tool: SculptTool,
@@ -1014,9 +1009,12 @@ pub struct SculptLiteApp {
     history: History,
     sculpt: SculptEngine,
     tool: SculptTool,
-    brush: BrushSettings,
-    stroke_behaviors: ToolStrokeBehaviors,
-    active_stroke_behavior: Option<StrokeBehavior>,
+    tool_settings: AllToolSettings,
+    brush_invert: bool,
+    symmetry: Option<SymmetryAxis>,
+    add_detail: bool,
+    /// How much further apart than usual the dabs are, because the mesh is slow to change.
+    dab_spread: f32,
     airbrush_dabs_per_second: f32,
     brush_radius_points: f32,
     voxel_remesh_settings: VoxelRemeshSettings,
@@ -1069,9 +1067,11 @@ impl SculptLiteApp {
             history: History::default(),
             sculpt: SculptEngine::default(),
             tool: SculptTool::default(),
-            brush: BrushSettings::default(),
-            stroke_behaviors: ToolStrokeBehaviors::default(),
-            active_stroke_behavior: None,
+            tool_settings: AllToolSettings::default(),
+            brush_invert: false,
+            symmetry: None,
+            add_detail: true,
+            dab_spread: 1.0,
             airbrush_dabs_per_second: DEFAULT_AIRBRUSH_DABS_PER_SECOND,
             brush_radius_points: INITIAL_BRUSH_RADIUS_POINTS,
             voxel_remesh_settings: VoxelRemeshSettings::default(),
@@ -1257,7 +1257,6 @@ impl SculptLiteApp {
         });
         self.stroke_sampler = None;
         self.grab_transform = None;
-        self.active_stroke_behavior = None;
         self.frame_render = FrameRenderBatch::default();
     }
 
@@ -1269,7 +1268,7 @@ impl SculptLiteApp {
             remesh_disabled_reason,
         } = prepared;
         let bounds = MeshBounds::from_mesh(&mesh);
-        self.sculpt.reset_for_mesh();
+        self.sculpt.reset_for_mesh(&mesh);
         if let (Some(renderer), Some(upload)) = (&self.renderer, upload) {
             renderer.install_prepared_mesh(upload);
         }
@@ -1281,7 +1280,6 @@ impl SculptLiteApp {
         }
         self.stroke_sampler = None;
         self.grab_transform = None;
-        self.active_stroke_behavior = None;
         self.frame_render = FrameRenderBatch::default();
     }
 
@@ -1695,14 +1693,16 @@ impl SculptLiteApp {
         }
     }
 
-    fn upload_vertices_partial(&self, changed_vertices: &[u32]) {
+    /// Sends everything that changed in the mesh to the renderer.
+    fn upload_changes(&mut self, changed_vertices: &[u32]) {
         if let (Some(renderer), Some(mesh)) = (
             &self.renderer,
             self.document
-                .as_ref()
-                .and_then(|document| document.mesh.as_ref()),
+                .as_mut()
+                .and_then(|document| document.mesh.as_mut()),
         ) {
-            renderer.update_vertices_partial(mesh, changed_vertices);
+            let topology = std::mem::take(&mut mesh.topology.changes);
+            renderer.update_partial(mesh, changed_vertices, &topology);
         }
     }
 
@@ -1720,7 +1720,8 @@ impl SculptLiteApp {
         }
         self.frame_render.vertices.sort_unstable();
         self.frame_render.vertices.dedup();
-        self.upload_vertices_partial(&self.frame_render.vertices);
+        let vertices = std::mem::take(&mut self.frame_render.vertices);
+        self.upload_changes(&vertices);
         context.request_repaint();
     }
 
@@ -1779,7 +1780,7 @@ impl SculptLiteApp {
                 if let Some(document) = self.document.as_mut() {
                     document.dirty |= moved;
                 }
-                self.upload_vertices_partial(&changed_vertices);
+                self.upload_changes(&changed_vertices);
                 self.refresh_document_bounds();
                 self.status = "Undo".to_owned();
             }
@@ -1807,7 +1808,7 @@ impl SculptLiteApp {
                 if let Some(document) = self.document.as_mut() {
                     document.dirty |= moved;
                 }
-                self.upload_vertices_partial(&changed_vertices);
+                self.upload_changes(&changed_vertices);
                 self.refresh_document_bounds();
                 self.status = "Redo".to_owned();
             }
@@ -1868,7 +1869,7 @@ impl SculptLiteApp {
                 " (undo memory limit reached)"
             }
         );
-        self.upload_vertices_partial(&changed_vertices);
+        self.upload_changes(&changed_vertices);
     }
 
     fn shortcut_availability(&self) -> ShortcutAvailability {
@@ -1922,19 +1923,29 @@ impl SculptLiteApp {
                 }
             },
             ShortcutAction::AdjustStrength(direction) => {
-                self.brush.strength =
-                    adjusted_brush_value(self.brush.strength, direction, 0.01, 1.0);
+                self.tool_settings[self.tool].strength = adjusted_brush_value(
+                    self.tool_settings[self.tool].strength,
+                    direction,
+                    0.01,
+                    1.0,
+                );
             }
             ShortcutAction::AdjustHardness(direction) => {
-                self.brush.falloff = adjusted_brush_value(self.brush.falloff, direction, 0.0, 0.95);
+                self.tool_settings[self.tool].hardness = adjusted_brush_value(
+                    self.tool_settings[self.tool].hardness,
+                    direction,
+                    0.0,
+                    0.95,
+                );
             }
             ShortcutAction::CycleStrokeApplication => {
-                let behavior = self.stroke_behaviors.get(self.tool).next();
-                self.stroke_behaviors.set(self.tool, behavior);
+                let settings = &mut self.tool_settings[self.tool];
+                settings.behavior = settings.behavior.next(self.tool);
+                let behavior = settings.behavior;
                 self.status = format!("{} stroke: {}", self.tool.label(), behavior.label());
             }
-            ShortcutAction::ToggleBrushInvert => self.brush.invert = !self.brush.invert,
-            ShortcutAction::SetSymmetry(symmetry) => self.brush.symmetry = symmetry,
+            ShortcutAction::ToggleBrushInvert => self.brush_invert = !self.brush_invert,
+            ShortcutAction::SetSymmetry(symmetry) => self.symmetry = symmetry,
             ShortcutAction::ClearMask => self.edit_mask(false),
             ShortcutAction::InvertMask => self.edit_mask(true),
         }
@@ -2201,7 +2212,7 @@ let label = shortcut_label(
 ui::field_label(ui, &label);
 }
                                     ui::slider(ui, "Strength", egui::Slider::new(
-                                        &mut self.brush.strength,
+                                        &mut self.tool_settings[self.tool].strength,
                                         0.01..=1.0,
                                     ));
                                     {
@@ -2220,7 +2231,7 @@ let label = shortcut_label(
 ui::field_label(ui, &label);
 }
                                     ui::slider(ui, "Hardness", egui::Slider::new(
-                                        &mut self.brush.falloff,
+                                        &mut self.tool_settings[self.tool].hardness,
                                         0.0..=0.95,
                                     ));
                                     let invert_label = shortcut_label(
@@ -2228,14 +2239,23 @@ ui::field_label(ui, &label);
                                         "Invert brush",
                                         &[ShortcutAction::ToggleBrushInvert],
                                     );
-                                    ui::checkbox(ui, &mut self.brush.invert, &invert_label);
+                                    ui::checkbox(ui, &mut self.brush_invert, &invert_label);
+                                    ui::checkbox(
+                                        ui,
+                                        &mut self.add_detail,
+                                        "Add detail under the brush",
+                                    )
+                                    .on_hover_text(
+                                        "Split triangles that are too coarse for the brush. The \
+                                         rest of the mesh stays as it is.",
+                                    );
                                 });
                             });
 
                         ui::section(ui, "stroke_section", "Stroke", true, |ui| {
                                 ui.add_enabled_ui(mesh_ready, |ui| {
                                     let supports_application = self.tool != SculptTool::Grab;
-                                    let current = self.stroke_behaviors.get(self.tool);
+                                    let current = self.tool_settings[self.tool].behavior;
                                     let mut selected = current;
                                     {
 let label = shortcut_label(
@@ -2250,7 +2270,7 @@ ui::field_label(ui, &label);
                                             .width(ui.available_width())
                                             .selected_text(selected.label())
                                             .show_ui(ui, |ui| {
-                                                for behavior in StrokeBehavior::ALL {
+                                                for &behavior in StrokeBehavior::choices(self.tool) {
                                                     ui.selectable_value(
                                                         &mut selected,
                                                         behavior,
@@ -2261,7 +2281,7 @@ ui::field_label(ui, &label);
                                             }).response.accessible_name("Application");
                                     });
                                     if supports_application && selected != current {
-                                        self.stroke_behaviors.set(self.tool, selected);
+                                        self.tool_settings[self.tool].behavior = selected;
                                         self.status = format!(
                                             "{} stroke: {}",
                                             self.tool.label(),
@@ -2295,7 +2315,7 @@ ui::field_label(ui, &label);
                                 ui.add_enabled_ui(mesh_ready, |ui| {
                                     egui::ComboBox::from_id_salt("symmetry")
                                         .width(ui.available_width())
-                                        .selected_text(match self.brush.symmetry {
+                                        .selected_text(match self.symmetry {
                                             None => shortcut_label(
                                                 ui.ctx(),
                                                 "Off",
@@ -2338,7 +2358,7 @@ ui::field_label(ui, &label);
                                                     &[action],
                                                 );
                                                 ui.selectable_value(
-                                                    &mut self.brush.symmetry,
+                                                    &mut self.symmetry,
                                                     symmetry,
                                                     label,
                                                 );
@@ -2700,7 +2720,7 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     .map(|position| {
                         let mut cursor = BrushCursor::new(position, self.brush_radius_points);
                         cursor.active = self.sculpt.is_stroking();
-                        cursor.color = brush_cursor_color(self.tool, self.brush.invert, modifiers);
+                        cursor.color = brush_cursor_color(self.tool, self.brush_invert, modifiers);
                         cursor
                     });
                 if let Some(renderer) = &self.renderer {
@@ -2771,8 +2791,8 @@ if Button::new("Voxel remesh", Kind::Secondary)
 
                 let (badge_color, badge_text) = match self.camera.mode() {
                     CameraMode::Orbit => (
-                        brush_cursor_color(self.tool, self.brush.invert, modifiers),
-                        active_tool_text(self.tool, self.brush.invert, modifiers),
+                        brush_cursor_color(self.tool, self.brush_invert, modifiers),
+                        active_tool_text(self.tool, self.brush_invert, modifiers),
                     ),
                     CameraMode::Fly if self.fly_captured => (
                         theme::WARNING,
@@ -2782,11 +2802,11 @@ if Button::new("Voxel remesh", Kind::Secondary)
                         ),
                     ),
                     CameraMode::Fly => (
-                        brush_cursor_color(self.tool, self.brush.invert, modifiers),
+                        brush_cursor_color(self.tool, self.brush_invert, modifiers),
                         format!(
                             "Fly · hold RMB · {:.3} radii/s · {}",
                             self.camera.fly_speed(),
-                            active_tool_text(self.tool, self.brush.invert, modifiers)
+                            active_tool_text(self.tool, self.brush_invert, modifiers)
                         ),
                     ),
                 };
@@ -2823,17 +2843,12 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     && self.file_dialog.is_none()
                     && !self.sculpt.is_stroking()
                     && let Some((position, modifiers)) = viewport_primary_press
-                    && let Some(pointer_hit) = self.hit_at(position, camera_frame)
+                    && let Some(hit) = self.hit_at(position, camera_frame)
                     && let Some(document) = self.document.as_ref()
                     && let Some(mesh) = document.mesh.as_ref()
                 {
                     self.sculpt.begin_stroke(mesh);
-                    let effective_tool = effective_tool(self.tool, modifiers);
-                    self.active_stroke_behavior = Some(stroke_behavior_for_press(
-                        &self.stroke_behaviors,
-                        self.tool,
-                        modifiers,
-                    ));
+                    self.dab_spread = 1.0;
                     let sculpt_input = self.sculpt_input(camera_frame);
                     self.stroke_sampler = Some(StrokeSampler::begin(
                         position,
@@ -2844,33 +2859,9 @@ if Button::new("Voxel remesh", Kind::Secondary)
                         Instant::now(),
                     ));
                     if self.tool == SculptTool::Grab {
-                        let depth_scale = (pointer_hit.hit.distance
-                            / sculpt_input.camera.distance().max(1.0e-6))
-                        .max(0.05);
-                        let units_per_point =
-                            sculpt_input.camera.world_units_per_point() * depth_scale;
-                        let mut settings = sculpt_input.brush;
-                        settings.radius = sculpt_input.radius_points * units_per_point;
-                        let sample = BrushSample::from_hit(
-                            &pointer_hit.hit,
-                            pointer_hit.view_direction,
-                            MOUSE_PRESSURE,
-                            modifiers.ctrl,
-                        );
-                        let anchored = self.document.as_ref().is_some_and(|document| {
-                            document.mesh.as_ref().is_some_and(|mesh| {
-                                self.sculpt.anchor_grab(mesh, &settings, sample)
-                            })
-                        });
-                        if anchored {
-                            self.grab_transform = Some(GrabTransform {
-                                right: sculpt_input.camera.right(),
-                                up: sculpt_input.camera.up(),
-                                units_per_point,
-                            });
-                        }
+                        self.anchor_grab(sculpt_input, hit, modifiers);
                     }
-                    if effective_tool != SculptTool::Grab {
+                    if effective_tool(self.tool, modifiers) != SculptTool::Grab {
                         let initial_dab = self
                             .stroke_sampler
                             .as_mut()
@@ -2882,8 +2873,9 @@ if Button::new("Voxel remesh", Kind::Secondary)
                                     position: initial_dab.position,
                                     pressure: initial_dab.pressure,
                                     modifiers: initial_dab.modifiers,
-                                    hit: Some(pointer_hit),
+                                    hit: Some(hit),
                                     kind: DabKind::Spatial,
+                                    spacing: DAB_SPACING,
                                 },
                             );
                         }
@@ -2913,7 +2905,6 @@ if Button::new("Voxel remesh", Kind::Secondary)
                                             self.sculpt.apply_grab_delta(
                                                 mesh,
                                                 transform.world_delta(delta),
-                                                MOUSE_PRESSURE,
                                             )
                                         })
                                     });
@@ -2953,46 +2944,72 @@ if Button::new("Voxel remesh", Kind::Secondary)
         self.flush_frame_render_batch(context);
     }
 
-    fn hit_at(&self, pointer: Pos2, camera: CameraFrame) -> Option<PointerHit> {
+    fn hit_at(&self, pointer: Pos2, camera: CameraFrame) -> Option<RayHit> {
         let ray = camera.screen_ray(pointer)?;
-        let hit = self
-            .document
+        self.document
             .as_ref()?
             .mesh
             .as_ref()?
-            .raycast(ray.origin, ray.direction)?;
-        Some(PointerHit {
-            hit,
-            view_direction: ray.direction,
-        })
+            .raycast(ray.origin, ray.direction)
     }
 
     fn sculpt_input(&self, camera: CameraFrame) -> SculptInput {
-        let mut brush = self.brush;
-        brush.accumulation = self
-            .active_stroke_behavior
-            .unwrap_or_else(|| self.stroke_behaviors.get(self.tool))
-            .accumulation;
         SculptInput {
             camera,
             tool: self.tool,
-            brush,
             radius_points: self.brush_radius_points,
         }
     }
 
+    fn brush_settings(&self, tool: SculptTool, radius: f32) -> BrushSettings {
+        let ToolSettings {
+            strength,
+            hardness,
+            behavior,
+        } = self.tool_settings[tool];
+        BrushSettings {
+            radius,
+            strength,
+            hardness,
+            invert: self.brush_invert,
+            symmetry: self.symmetry,
+            accumulation: behavior.accumulation,
+            add_detail: self.add_detail,
+        }
+    }
+
     fn brush_spacing(&self) -> f32 {
-        (self.brush_radius_points * BRUSH_SPACING_RADIUS_FRACTION).max(1.0)
+        (self.brush_radius_points * DAB_SPACING).max(1.0)
+    }
+
+    fn anchor_grab(&mut self, input: SculptInput, hit: RayHit, modifiers: Modifiers) {
+        let units_per_point = input.camera.world_units_per_point_at(hit.position);
+        let settings = self.brush_settings(SculptTool::Grab, input.radius_points * units_per_point);
+        let sample = BrushSample::from_hit(&hit, MOUSE_PRESSURE, modifiers.ctrl, DAB_SPACING);
+        let anchored = self
+            .document
+            .as_mut()
+            .and_then(|document| document.mesh.as_mut())
+            .is_some_and(|mesh| self.sculpt.anchor_grab(mesh, &settings, sample));
+        if anchored {
+            self.grab_transform = Some(GrabTransform {
+                right: input.camera.right(),
+                up: input.camera.up(),
+                units_per_point,
+            });
+        }
     }
 
     fn apply_spatial_dabs(&mut self) {
         let started = Instant::now();
         let mut processed = 0;
+        let mut late = false;
         while processed < MAX_DABS_PER_FRAME {
+            let spread = self.dab_spread;
             let dab = self
                 .stroke_sampler
                 .as_mut()
-                .and_then(StrokeSampler::next_spatial_dab);
+                .and_then(|sampler| sampler.next_spatial_dab(spread));
             let Some(dab) = dab else {
                 break;
             };
@@ -3004,28 +3021,37 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     modifiers: dab.modifiers,
                     hit: None,
                     kind: DabKind::Spatial,
+                    spacing: dab.spacing / dab.context.radius_points,
                 },
             );
             processed += 1;
             if started.elapsed() >= SCULPT_FRAME_BUDGET {
+                late = true;
                 break;
             }
         }
-        if processed != 0
-            && let Some(sampler) = self.stroke_sampler.as_mut()
-        {
+        let Some(sampler) = self.stroke_sampler.as_mut() else {
+            return;
+        };
+        if processed != 0 {
             sampler.record_spatial_dab();
         }
+        // Dabs that cannot keep up with the pointer get further apart, but have more effect each.
+        self.dab_spread = if late && sampler.has_pending_path() {
+            (self.dab_spread * 1.25).min(MAX_DAB_SPREAD)
+        } else {
+            (self.dab_spread / 1.05).max(1.0)
+        };
     }
 
     fn apply_airbrush_dab(&mut self) {
-        let behavior = self.active_stroke_behavior.unwrap_or_default();
         let interval = self.airbrush_interval();
         let dab = self.stroke_sampler.as_ref().and_then(|sampler| {
             let pointer = sampler.pointer();
+            let tool = effective_tool(pointer.context.tool, pointer.modifiers);
             (timed_dabs_enabled(
-                behavior,
-                effective_tool(pointer.context.tool, pointer.modifiers),
+                self.tool_settings[tool].behavior,
+                tool,
                 sampler.is_released(),
             ) && sampler.airbrush_due(interval))
             .then_some(pointer)
@@ -3041,6 +3067,7 @@ if Button::new("Voxel remesh", Kind::Secondary)
                 modifiers: dab.modifiers,
                 hit: None,
                 kind: DabKind::Timed,
+                spacing: DAB_SPACING,
             },
         );
         if let Some(sampler) = self.stroke_sampler.as_mut() {
@@ -3059,10 +3086,12 @@ if Button::new("Voxel remesh", Kind::Secondary)
     fn finish_pointer_stroke(&mut self) {
         let outcome = self
             .document
-            .as_ref()
-            .and_then(|document| document.mesh.as_ref())
+            .as_mut()
+            .and_then(|document| document.mesh.as_mut())
             .map(|mesh| self.sculpt.end_stroke(mesh))
             .unwrap_or_default();
+        let updated_vertices = self.sculpt.take_updated_vertices();
+        self.queue_frame_render_update(updated_vertices);
         let warning = outcome.warning;
         let history_entry = (!outcome.edit.is_empty()).then_some(HistoryEntry::Local(outcome.edit));
         if let Some(history_entry) = history_entry {
@@ -3072,11 +3101,12 @@ if Button::new("Voxel remesh", Kind::Secondary)
             } else {
                 format!("{} stroke (undo memory limit reached)", self.tool.label())
             };
-            self.status = warning.as_ref().map_or(base_status.clone(), |warning| {
-                format!("{base_status} · {warning}")
-            });
+            self.status = match warning {
+                Some(warning) => format!("{base_status} · {warning}"),
+                None => base_status,
+            };
         } else if let Some(warning) = warning {
-            self.status = warning;
+            self.status = warning.to_owned();
         }
         if self
             .document
@@ -3087,26 +3117,16 @@ if Button::new("Voxel remesh", Kind::Secondary)
         }
         self.stroke_sampler = None;
         self.grab_transform = None;
-        self.active_stroke_behavior = None;
     }
 
     fn apply_pointer_sample(&mut self, input: SculptInput, dab: PointerDab) {
-        let Some(pointer_hit) = dab.hit.or_else(|| self.hit_at(dab.position, input.camera)) else {
+        let Some(hit) = dab.hit.or_else(|| self.hit_at(dab.position, input.camera)) else {
             return;
         };
-        let hit = pointer_hit.hit;
-
-        let depth_scale = (hit.distance / input.camera.distance().max(1.0e-6)).max(0.05);
-        let units_per_point = input.camera.world_units_per_point() * depth_scale;
+        let units_per_point = input.camera.world_units_per_point_at(hit.position);
         let effective_tool = effective_tool(input.tool, dab.modifiers);
-        let mut settings = input.brush;
-        settings.radius = input.radius_points * units_per_point;
-        let sample = BrushSample::from_hit(
-            &hit,
-            pointer_hit.view_direction,
-            dab.pressure,
-            dab.modifiers.ctrl,
-        );
+        let settings = self.brush_settings(effective_tool, input.radius_points * units_per_point);
+        let sample = BrushSample::from_hit(&hit, dab.pressure, dab.modifiers.ctrl, dab.spacing);
 
         let changed = self.document.as_mut().is_some_and(|document| {
             document.mesh.as_mut().is_some_and(|mesh| {
@@ -3120,9 +3140,6 @@ if Button::new("Voxel remesh", Kind::Secondary)
     fn consume_sculpt_step(&mut self, changed: bool, geometry_changed: bool) {
         let committed = self.sculpt.take_sample_committed();
         let updated_vertices = self.sculpt.take_updated_vertices();
-        if let Some(warning) = self.sculpt.blocked_warning() {
-            self.status = warning.to_owned();
-        }
         // STL cannot store masks, so painting one leaves nothing to export.
         if committed
             && geometry_changed
@@ -3291,12 +3308,13 @@ impl eframe::App for SculptLiteApp {
         if let Some(sampler) = &self.stroke_sampler {
             if sampler.has_pending_path() {
                 context.request_repaint();
-            } else if timed_dabs_enabled(
-                self.active_stroke_behavior.unwrap_or_default(),
-                effective_tool(sampler.pointer().context.tool, sampler.pointer().modifiers),
-                sampler.is_released(),
-            ) {
-                context.request_repaint_after(sampler.airbrush_wait(self.airbrush_interval()));
+            } else {
+                let pointer = sampler.pointer();
+                let tool = effective_tool(pointer.context.tool, pointer.modifiers);
+                let behavior = self.tool_settings[tool].behavior;
+                if timed_dabs_enabled(behavior, tool, sampler.is_released()) {
+                    context.request_repaint_after(sampler.airbrush_wait(self.airbrush_interval()));
+                }
             }
         }
         if self.background_task.is_some() {
@@ -3716,40 +3734,42 @@ mod tests {
     }
 
     #[test]
-    fn stroke_application_cycles_and_is_remembered_per_effective_tool() {
-        assert_eq!(StrokeBehavior::CAPPED.next(), StrokeBehavior::ACCUMULATE);
-        assert_eq!(StrokeBehavior::ACCUMULATE.next(), StrokeBehavior::AIRBRUSH);
-        assert_eq!(StrokeBehavior::AIRBRUSH.next(), StrokeBehavior::CAPPED);
+    fn stroke_application_cycles_through_what_the_tool_supports() {
+        let cycle = |tool: SculptTool| {
+            let first = AllToolSettings::default()[tool].behavior;
+            let second = first.next(tool);
+            [first, second, second.next(tool)]
+        };
+        assert_eq!(
+            cycle(SculptTool::Draw),
+            [
+                StrokeBehavior::CAPPED,
+                StrokeBehavior::ACCUMULATE,
+                StrokeBehavior::AIRBRUSH
+            ]
+        );
+        assert_eq!(
+            cycle(SculptTool::Smooth),
+            [
+                StrokeBehavior::ACCUMULATE,
+                StrokeBehavior::AIRBRUSH,
+                StrokeBehavior::ACCUMULATE
+            ]
+        );
+    }
 
-        let mut behaviors = ToolStrokeBehaviors::default();
-        behaviors.set(SculptTool::Draw, StrokeBehavior::ACCUMULATE);
-        behaviors.set(SculptTool::Smooth, StrokeBehavior::AIRBRUSH);
-        behaviors.set(SculptTool::Shrink, StrokeBehavior::ACCUMULATE);
-
-        let captured = stroke_behavior_for_press(&behaviors, SculptTool::Draw, Modifiers::NONE);
-        behaviors.set(SculptTool::Draw, StrokeBehavior::AIRBRUSH);
-        assert_eq!(captured, StrokeBehavior::ACCUMULATE);
-        behaviors.set(SculptTool::Draw, StrokeBehavior::ACCUMULATE);
-
+    #[test]
+    fn every_tool_has_its_own_settings() {
+        let mut settings = AllToolSettings::default();
+        for tool in SculptTool::ALL {
+            assert_eq!(settings[tool].strength, tool.default_strength());
+            assert_eq!(settings[tool].hardness, tool.default_hardness());
+        }
+        settings[SculptTool::Draw].strength = 0.9;
+        assert_eq!(settings[SculptTool::Draw].strength, 0.9);
         assert_eq!(
-            stroke_behavior_for_press(&behaviors, SculptTool::Draw, Modifiers::NONE),
-            StrokeBehavior::ACCUMULATE
-        );
-        assert_eq!(
-            stroke_behavior_for_press(&behaviors, SculptTool::Draw, Modifiers::SHIFT),
-            StrokeBehavior::AIRBRUSH
-        );
-        assert_eq!(
-            stroke_behavior_for_press(&behaviors, SculptTool::Clay, Modifiers::NONE),
-            StrokeBehavior::CAPPED
-        );
-        assert_eq!(
-            stroke_behavior_for_press(&behaviors, SculptTool::Shrink, Modifiers::NONE),
-            StrokeBehavior::ACCUMULATE
-        );
-        assert_eq!(
-            stroke_behavior_for_press(&behaviors, SculptTool::Grab, Modifiers::NONE),
-            StrokeBehavior::CAPPED
+            settings[SculptTool::Clay].strength,
+            SculptTool::Clay.default_strength()
         );
     }
 
@@ -4011,7 +4031,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_render_batch_merges_fixed_topology_edits() {
+    fn frame_render_batch_merges_edits() {
         let mut batch = FrameRenderBatch::default();
         batch.queue(vec![1, 2]);
         batch.queue(vec![3, 4]);
@@ -4030,7 +4050,6 @@ mod tests {
         let original = SculptInput {
             camera: camera.frame(viewport).unwrap(),
             tool: SculptTool::Draw,
-            brush: BrushSettings::default(),
             radius_points: 55.0,
         };
         let mut sampler = StrokeSampler::begin(
@@ -4045,7 +4064,7 @@ mod tests {
 
         camera.orbit(Vec2::new(80.0, 20.0));
         let navigated = camera.frame(viewport).unwrap();
-        let queued = sampler.next_spatial_dab().unwrap();
+        let queued = sampler.next_spatial_dab(1.0).unwrap();
 
         assert_eq!(queued.context, original);
         assert_ne!(queued.context.camera, navigated);

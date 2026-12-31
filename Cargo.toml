@@ -17,6 +17,7 @@ glam = { version = "0.33", features = ["bytemuck"] }
 hashbrown = "0.16"
 manifold-rust = { version = "=0.9.0", features = ["parallel"] }
 pollster = "0.4"
+rayon = "1.12"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 smallvec = "1.15"
 thiserror = "2"
@@ -37,6 +38,10 @@ wgpu = { version = "30.0", default-features = false, features = ["metal"] }
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", default-features = false, features = ["eframe", "wgpu"] }
 tempfile = "3"
+
+# The tests sculpt whole meshes, which takes minutes without optimization.
+[profile.test]
+opt-level = 1
 
 [profile.release]
 lto = "thin"

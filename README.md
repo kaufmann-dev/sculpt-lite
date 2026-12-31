@@ -4,7 +4,7 @@
 [Development](#development)
 
 A native desktop app for Windows, macOS, and Linux for importing, sculpting, voxel-remeshing, and exporting STL meshes.
-Everything runs locally with fixed-topology brushes, symmetry, masking, undo/redo, and a wireframe overlay.
+Everything runs locally with ten brushes that add detail where they need it, symmetry, masking, undo/redo, and a wireframe overlay.
 
 ## Install
 
@@ -77,24 +77,30 @@ Fly defaults to **Level** movement (`W/S` and `A/D` stay horizontal); switch to 
 
 ## Brushes
 
-| Key | Brush   | Behavior                                                |
-| --- | ------- | ------------------------------------------------------- |
-| `1` | Draw    | Raise or recess along the brush footprint normal        |
-| `2` | Clay    | Build onto a stabilized surface plane                   |
-| `3` | Crease  | Carve and pinch sharp grooves                           |
-| `4` | Inflate | Expand or deflate along local surface normals           |
-| `5` | Smooth  | Low-shrink two-pass surface smoothing                   |
-| `6` | Pinch   | Pull nearby vertices toward the stroke center           |
-| `7` | Flatten | Level geometry toward a stabilized surface plane        |
-| `8` | Grab    | Drag an anchored region continuously with the cursor    |
-| `9` | Mask    | Paint protected regions excluded from sculpting         |
-| `0` | Shrink  | Single-pass smoothing that intentionally reduces volume |
+| Key | Brush   | Behavior, and what it does inverted                          |
+| --- | ------- | ------------------------------------------------------------ |
+| `1` | Draw    | Raise the surface, or lower it                               |
+| `2` | Clay    | Fill up low areas in broad layers, or trim high ones         |
+| `3` | Crease  | Cut a sharp groove along the stroke, or raise a ridge        |
+| `4` | Inflate | Expand the surface along its normals, or deflate it          |
+| `5` | Smooth  | Remove bumps and keep the volume                             |
+| `6` | Pinch   | Pull the surface toward the line of the stroke, or spread it |
+| `7` | Flatten | Level the surface, or exaggerate its bumps                   |
+| `8` | Grab    | Pull a region along with the pointer                         |
+| `9` | Mask    | Protect areas from the other brushes, or unprotect them      |
+| `0` | Shrink  | Smooth the surface and let it lose volume                    |
 
-Press `A` to cycle stroke buildup per tool: **Capped** (apply up to brush peak per stroke), **Accumulate** (build with each distance-spaced dab), or **Airbrush** (add timed buildup while held still).
+Every brush keeps its own strength, hardness, and stroke mode. Radius, invert, and symmetry apply to all of them.
+
+**Add detail under the brush** splits triangles that are too coarse for the brush, so that small brushes work on large flat
+triangles as well. This does not change the shape by itself, and the rest of the mesh stays as it is.
+
+Press `A` to cycle the stroke mode: **Capped** (stop at the peak of the brush, only for Draw, Clay, Crease, Inflate, and Mask),
+**Accumulate** (build up with every pass), or **Airbrush** (also build up while held still).
 
 ## Voxel remeshing
 
-Open **Mesh** in the tool panel to replace the object with a uniform voxel-derived surface when local triangles become too coarse for fine detail.
+Open **Mesh** in the tool panel to rebuild the whole object with evenly sized triangles, for example when its triangles have become uneven.
 
 - Requires a closed two-manifold mesh (open or non-manifold STLs can still be sculpted and exported).
 - Resolution spans `32` to `192` cells across the longest axis (default `96`), showing the resulting voxel size.

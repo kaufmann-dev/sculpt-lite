@@ -886,8 +886,9 @@ mod tests {
             while let Some(face) = stack.pop() {
                 let triangle = mesh.triangles[face as usize];
                 for corner in 0..3 {
-                    for &neighbor in &mesh.topology.edge_faces
-                        [&ordered_edge(triangle[corner], triangle[(corner + 1) % 3])]
+                    for &neighbor in mesh
+                        .topology
+                        .faces_at_edge(triangle[corner], triangle[(corner + 1) % 3])
                     {
                         if !visited[neighbor as usize] {
                             visited[neighbor as usize] = true;

@@ -80,14 +80,11 @@ impl CameraFrame {
         self.view_projection
     }
 
+    /// The size of a screen point at the depth of a world position.
     #[must_use]
-    pub fn world_units_per_point(self) -> f32 {
-        self.world_units_per_point
-    }
-
-    #[must_use]
-    pub fn distance(self) -> f32 {
-        self.distance
+    pub fn world_units_per_point_at(self, position: Vec3) -> f32 {
+        let depth = (position - self.eye).dot(self.up.cross(self.right));
+        self.world_units_per_point * (depth / self.distance.max(1.0e-6)).max(1.0e-3)
     }
 }
 

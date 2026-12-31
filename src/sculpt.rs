@@ -1,15 +1,33 @@
+//! The brushes. Every dab first splits triangles that are too coarse for the brush, then moves the
+//! vertices below it.
+
 use std::fmt;
 
 use glam::Vec3;
-use hashbrown::{HashMap, HashSet};
+use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use crate::{
     history::{LocalEdit, MaskChange, PositionChange},
-    mesh::{Mesh, RayHit, VertexTraversalScratch},
+    mesh::{EdgeSplit, Marks, Mesh, PARALLEL_THRESHOLD, RayHit, positions_form_valid_triangle},
 };
 
-const BLOCKED_WARNING: &str = "Stopped where the brush would fold or collapse triangles; smooth the area or voxel-remesh the mesh";
+/// The distance between two dabs as a fraction of the brush radius.
+pub const DAB_SPACING: f32 = 0.1;
+/// Splitting makes edges shorter than this fraction of the brush radius.
+const DETAIL_PER_RADIUS: f32 = 1.0 / 12.0;
+/// How far Draw, Inflate, and Crease move the surface at full strength, as a fraction of the radius.
+const PEAK: f32 = 0.4;
+/// More faces than this are too slow to handle, so brushes stop adding any.
+const FACE_LIMIT: usize = 8_000_000;
+
+/// The most triangles that one dab adds, so that no dab takes long. The next one goes on from there.
+/// An even surface needs less than half as many, but a crumpled one has a lot more area.
+const MAX_ADDED_FACES: usize = 16_000;
+
+const COARSE_WARNING: &str = "The triangles are too coarse for this brush; use a larger brush, add detail under the brush, or voxel-remesh the mesh";
+const FACE_LIMIT_WARNING: &str =
+    "The mesh has 8 million triangles, so brushes no longer add detail";
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SculptTool {
@@ -59,22 +77,57 @@ impl SculptTool {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Grab => "Pull a region of the surface with the pointer.",
+            Self::Grab => "Pull a region of the surface along with the pointer.",
             Self::Draw => "Raise the surface, or lower it while inverted.",
-            Self::Clay => "Build or trim broad forms against a local surface plane.",
-            Self::Crease => "Cut or raise a sharp line while pinching its sides together.",
+            Self::Clay => "Fill up low areas in broad layers, or trim high areas while inverted.",
+            Self::Crease => {
+                "Cut a sharp groove along the stroke, or raise a sharp ridge while inverted."
+            }
             Self::Inflate => "Expand the surface along its normals, or deflate it while inverted.",
-            Self::Smooth => "Relax surface variation without changing the overall form quickly.",
-            Self::Pinch => "Pull nearby surface points toward the brush center.",
-            Self::Flatten => "Move the surface toward the brush's local plane.",
+            Self::Smooth => "Remove bumps and keep the volume.",
+            Self::Pinch => "Pull the surface toward the stroke, or spread it while inverted.",
+            Self::Flatten => "Level the surface, or exaggerate its bumps while inverted.",
             Self::Mask => "Paint protection that limits the effect of sculpting tools.",
-            Self::Shrink => "Aggressively smooth and shrink the surface without removing polygons.",
+            Self::Shrink => "Smooth the surface and let it lose volume.",
         }
     }
 
     /// Whether inverting the brush changes what the tool does.
     #[must_use]
     pub const fn can_invert(self) -> bool {
+        !matches!(self, Self::Grab | Self::Smooth | Self::Shrink)
+    }
+
+    /// Whether a stroke can stop at a peak. The other tools work by repetition.
+    #[must_use]
+    pub const fn can_cap(self) -> bool {
+        matches!(
+            self,
+            Self::Draw | Self::Clay | Self::Crease | Self::Inflate | Self::Mask
+        )
+    }
+
+    #[must_use]
+    pub const fn default_strength(self) -> f32 {
+        match self {
+            Self::Grab | Self::Mask => 1.0,
+            Self::Inflate => 0.4,
+            _ => 0.5,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_hardness(self) -> f32 {
+        match self {
+            Self::Clay | Self::Mask => 0.5,
+            Self::Flatten => 0.3,
+            Self::Draw | Self::Inflate => 0.1,
+            Self::Crease | Self::Smooth | Self::Pinch | Self::Grab | Self::Shrink => 0.0,
+        }
+    }
+
+    /// Whether the back of a thin wall below the brush stays untouched.
+    const fn fades_with_angle(self) -> bool {
         !matches!(self, Self::Grab | Self::Smooth | Self::Shrink)
     }
 }
@@ -125,39 +178,30 @@ pub enum Accumulation {
 pub struct BrushSettings {
     /// Brush radius in mesh/world coordinates.
     pub radius: f32,
-    /// Normalized effect strength. Values above one are accepted for expert use.
+    /// Effect strength from 0 to 1.
     pub strength: f32,
     /// Hard core of the brush from 0 (fully soft) to 1 (hard edged).
-    pub falloff: f32,
+    pub hardness: f32,
     pub invert: bool,
     pub symmetry: Option<SymmetryAxis>,
     pub accumulation: Accumulation,
-}
-
-impl Default for BrushSettings {
-    fn default() -> Self {
-        Self {
-            radius: 1.0,
-            strength: 0.35,
-            falloff: 0.15,
-            invert: false,
-            symmetry: None,
-            accumulation: Accumulation::Capped,
-        }
-    }
+    /// Whether triangles that are too coarse for the brush are split.
+    pub add_detail: bool,
 }
 
 /// One world-space sample of an active pointer stroke.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushSample {
     pub center: Vec3,
+    /// The surface normal, facing the viewer.
     pub normal: Vec3,
-    /// Direction from the camera towards the mesh.
-    pub view_direction: Vec3,
     pub seed_triangle: u32,
     pub pressure: f32,
     /// Temporary inversion, normally supplied by the Ctrl modifier.
     pub invert_modifier: bool,
+    /// Distance from the previous dab as a fraction of the radius. Dabs that are further apart have
+    /// more effect, so the result of a stroke does not depend on the spacing.
+    pub spacing: f32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,69 +212,41 @@ pub enum DabKind {
 
 impl BrushSample {
     #[must_use]
-    pub fn from_hit(
-        hit: &RayHit,
-        view_direction: Vec3,
-        pressure: f32,
-        invert_modifier: bool,
-    ) -> Self {
+    pub fn from_hit(hit: &RayHit, pressure: f32, invert_modifier: bool, spacing: f32) -> Self {
         Self {
             center: hit.position,
             normal: hit.normal,
-            view_direction,
             seed_triangle: hit.triangle,
             pressure,
             invert_modifier,
+            spacing,
         }
     }
 
-    fn reflected(self, axis: SymmetryAxis, plane_center: Vec3, seed_triangle: u32) -> Self {
-        Self {
-            center: axis.reflect_point(self.center, plane_center),
+    fn reflected(self, axis: SymmetryAxis, plane_center: Vec3, mesh: &Mesh) -> Option<Self> {
+        let center = axis.reflect_point(self.center, plane_center);
+        Some(Self {
+            center,
             normal: axis.reflect_vector(self.normal),
-            view_direction: axis.reflect_vector(self.view_direction),
-            seed_triangle,
+            seed_triangle: mesh.nearest_triangle(center)?,
             ..self
-        }
+        })
+    }
+
+    fn is_usable(&self, settings: &BrushSettings) -> bool {
+        settings.radius.is_finite()
+            && settings.radius > f32::EPSILON
+            && settings.strength.is_finite()
+            && settings.strength > 0.0
+            && self.center.is_finite()
+            && self.normal.is_finite()
+            && self.pressure > 0.0
+            && self.spacing > 0.0
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct StrokeState {
-    symmetry_center: Vec3,
-    original: StrokeOriginals,
-    coverage: CoverageMap,
-    planes: HashMap<PlaneChannel, BrushFrame>,
-    density_checked: bool,
-    warning: Option<String>,
-    grab: Option<GrabState>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GrabVertex {
-    base: Vec3,
-    primary_influence: f32,
-    mirrored_influence: f32,
-}
-
-#[derive(Clone, Debug, Default)]
-struct GrabState {
-    vertices: HashMap<u32, GrabVertex>,
-    desired_delta: Vec3,
-    symmetry: Option<SymmetryAxis>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum PassSide {
-    Primary,
-    Mirrored,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct PlaneChannel {
-    tool: SculptTool,
-    side: PassSide,
-}
+/// The samples of a dab: the pointer and, with symmetry, its mirror image.
+type Samples = SmallVec<[BrushSample; 2]>;
 
 #[derive(Clone, Copy, Debug)]
 struct BrushFrame {
@@ -238,65 +254,167 @@ struct BrushFrame {
     normal: Vec3,
 }
 
-#[derive(Clone, Debug, Default)]
-struct StrokeOriginals {
-    positions: HashMap<u32, Vec3>,
-    masks: HashMap<u32, f32>,
+/// What one side of a stroke remembers from its previous dabs.
+#[derive(Clone, Copy, Debug, Default)]
+struct Guide {
+    /// The averaged surface plane of Clay and Flatten.
+    plane: Option<(SculptTool, BrushFrame)>,
+    previous_center: Option<Vec3>,
+    /// The direction of the stroke.
+    direction: Option<Vec3>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum CoveragePolarity {
-    Add,
-    Subtract,
-    Neutral,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct CoverageChannel {
-    tool: SculptTool,
-    polarity: CoveragePolarity,
-}
-
-type CoverageKey = (CoverageChannel, u32);
-type CoverageMap = HashMap<CoverageKey, f32>;
-
-impl CoverageChannel {
-    fn for_sample(tool: SculptTool, inverted: bool) -> Option<Self> {
-        let polarity = match tool {
-            SculptTool::Grab => return None,
-            SculptTool::Smooth | SculptTool::Shrink => CoveragePolarity::Neutral,
-            SculptTool::Draw
-            | SculptTool::Clay
-            | SculptTool::Crease
-            | SculptTool::Inflate
-            | SculptTool::Pinch
-            | SculptTool::Flatten
-            | SculptTool::Mask => {
-                if inverted {
-                    CoveragePolarity::Subtract
-                } else {
-                    CoveragePolarity::Add
-                }
-            }
+impl Guide {
+    fn advance(&mut self, center: Vec3, radius: f32) {
+        let Some(previous) = self.previous_center else {
+            self.previous_center = Some(center);
+            return;
         };
-        Some(Self { tool, polarity })
+        let step = center - previous;
+        if step.length() < radius * 0.02 {
+            return;
+        }
+        let step = step.normalize_or_zero();
+        let direction = self.direction.map_or(step, |direction| direction + step);
+        self.direction = direction.try_normalize().or(Some(step));
+        self.previous_center = Some(center);
     }
+}
+
+#[derive(Debug)]
+struct StrokeState {
+    symmetry_center: Vec3,
+    /// Vertices from here on were added by this stroke.
+    first_added_vertex: u32,
+    splits: Vec<EdgeSplit>,
+    moved: bool,
+    /// The first position and mask of every older vertex that changed.
+    positions: Vec<(u32, Vec3)>,
+    masks: Vec<(u32, f32)>,
+    /// The tool and polarity that the coverage of a capped stroke belongs to.
+    coverage_channel: Option<(SculptTool, bool)>,
+    guides: [Guide; 2],
+    density_checked: bool,
+    warning: Option<&'static str>,
+    grab: Option<GrabState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GrabVertex {
+    vertex: u32,
+    /// Where the vertex would be without the grab.
+    base: Vec3,
+    /// How much the vertex follows the pointer and its mirror image.
+    influences: [f32; 2],
+}
+
+#[derive(Debug)]
+struct GrabState {
+    vertices: Vec<GrabVertex>,
+    delta: Vec3,
+    symmetry: Option<SymmetryAxis>,
+    /// Edges stretched beyond this length are split.
+    detail: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StrokeOutcome {
     pub edit: LocalEdit,
-    pub warning: Option<String>,
+    pub warning: Option<&'static str>,
 }
 
-#[derive(Default, Debug)]
+/// What moves the vertices of a dab.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mover {
+    Brush,
+    /// The drag of a grab, which places every vertex relative to where it would be without it.
+    Grab,
+}
+
+/// Maps vertices to their place in a list.
+#[derive(Debug, Default)]
+struct Slots {
+    marks: Marks,
+    slots: Vec<u32>,
+}
+
+impl Slots {
+    fn assign(&mut self, vertices: impl Iterator<Item = u32>, vertex_count: usize) {
+        self.marks.reset(vertex_count);
+        for (slot, vertex) in vertices.enumerate() {
+            self.insert(vertex, slot as u32);
+        }
+    }
+
+    fn insert(&mut self, vertex: u32, slot: u32) {
+        let len = self.slots.len().max(vertex as usize + 1);
+        self.slots.resize(len, 0);
+        self.marks.grow(len);
+        self.marks.insert(vertex);
+        self.slots[vertex as usize] = slot;
+    }
+
+    fn get(&self, vertex: u32) -> Option<usize> {
+        self.marks
+            .contains(vertex)
+            .then(|| self.slots[vertex as usize] as usize)
+    }
+}
+
+/// The vertices below one side of the brush.
+#[derive(Debug, Default)]
+struct Pass {
+    vertices: Vec<u32>,
+    locals: Vec<Local>,
+}
+
+/// What the brushes need to know about a vertex.
+#[derive(Clone, Copy, Debug)]
+struct Local {
+    position: Vec3,
+    /// The vertex normal on the side of the viewer.
+    normal: Vec3,
+    /// The share of the surface that belongs to the vertex.
+    area: f32,
+    falloff: f32,
+    /// Strength, falloff, angle, and mask combined.
+    influence: f32,
+}
+
+/// The movement of a vertex at full influence.
+#[derive(Clone, Copy, Debug, Default)]
+struct Motion {
+    /// The part that a capped stroke limits.
+    limited: Vec3,
+    /// The part that repeats with every dab.
+    repeated: Vec3,
+}
+
+/// The proposals of all passes for a vertex.
+#[derive(Clone, Copy, Debug, Default)]
+struct Proposal {
+    vertex: u32,
+    motion: Motion,
+    influence_sum: f32,
+    influence: f32,
+}
+
+#[derive(Debug, Default)]
 pub struct SculptEngine {
     active: Option<StrokeState>,
     symmetry_center: Option<Vec3>,
-    traversal: VertexTraversalScratch,
-    source_positions: HashMap<u32, Vec3>,
+    passes: [Pass; 2],
+    /// The places of vertices in the proposals, and later in the movements.
+    slots: Slots,
+    pass_slots: Slots,
+    grab_slots: Slots,
+    visited: Marks,
+    /// Vertices whose first position or mask the stroke has saved.
+    saved: Marks,
+    /// The strongest influence of a capped stroke so far.
+    covered: Marks,
+    coverage: Vec<f32>,
     updated_vertices: Vec<u32>,
-    blocked: bool,
     sample_committed: bool,
 }
 
@@ -308,207 +426,164 @@ impl SculptEngine {
 
     /// Resets the state for a newly opened object and puts its symmetry planes in its center.
     pub fn reset_for_document(&mut self, mesh: &Mesh) {
-        self.reset_for_mesh();
         self.symmetry_center = Some(mesh.center().unwrap_or(Vec3::ZERO));
+        self.reset_for_mesh(mesh);
     }
 
     /// Resets the state that belongs to the replaced mesh of an object. The symmetry planes stay,
     /// because sculpting has usually moved the center.
-    pub fn reset_for_mesh(&mut self) {
-        self.active = None;
-        self.traversal = VertexTraversalScratch::default();
-        self.source_positions = HashMap::new();
-        self.updated_vertices = Vec::new();
-        self.blocked = false;
-        self.sample_committed = false;
+    pub fn reset_for_mesh(&mut self, mesh: &Mesh) {
+        *self = Self {
+            symmetry_center: self.symmetry_center,
+            ..Self::default()
+        };
+        // Allocating here, with room for new vertices, keeps the first dab from being slow.
+        let len = mesh.positions.capacity();
+        for marks in [
+            &mut self.slots.marks,
+            &mut self.pass_slots.marks,
+            &mut self.grab_slots.marks,
+            &mut self.visited,
+            &mut self.saved,
+            &mut self.covered,
+        ] {
+            marks.grow(len);
+        }
+        for slots in [&mut self.slots, &mut self.pass_slots, &mut self.grab_slots] {
+            slots.slots.resize(len, 0);
+        }
+        self.coverage.resize(len, 0.0);
     }
 
     pub fn begin_stroke(&mut self, mesh: &Mesh) {
         let symmetry_center = *self
             .symmetry_center
             .get_or_insert_with(|| mesh.center().unwrap_or(Vec3::ZERO));
+        self.saved.reset(mesh.positions.len());
         self.active = Some(StrokeState {
             symmetry_center,
-            original: StrokeOriginals::default(),
-            coverage: CoverageMap::new(),
-            planes: HashMap::new(),
+            first_added_vertex: mesh.positions.len() as u32,
+            splits: Vec::new(),
+            moved: false,
+            positions: Vec::new(),
+            masks: Vec::new(),
+            coverage_channel: None,
+            guides: [Guide::default(); 2],
             density_checked: false,
             warning: None,
             grab: None,
         });
-        self.updated_vertices.clear();
-        self.blocked = false;
-        self.sample_committed = false;
+        self.clear_step_outputs();
     }
 
     /// Captures the region affected by Grab without deforming it.
     pub fn anchor_grab(
         &mut self,
-        mesh: &Mesh,
+        mesh: &mut Mesh,
         settings: &BrushSettings,
         sample: BrushSample,
     ) -> bool {
-        let Some(stroke) = self.active.as_ref() else {
-            return false;
-        };
-        if settings.radius <= f32::EPSILON
-            || !settings.radius.is_finite()
-            || !sample.center.is_finite()
-            || !sample.normal.is_finite()
-            || !sample.view_direction.is_finite()
-        {
+        if self.active.is_none() || !sample.is_usable(settings) {
             return false;
         }
-        let symmetry_center = stroke.symmetry_center;
-        let mut samples = SmallVec::<[(BrushSample, PassSide); 2]>::new();
-        samples.push((sample, PassSide::Primary));
-        if let Some(axis) = settings.symmetry {
-            let center = axis.reflect_point(sample.center, symmetry_center);
-            if let Some(seed) = mesh.nearest_triangle(center) {
-                samples.push((
-                    sample.reflected(axis, symmetry_center, seed),
-                    PassSide::Mirrored,
-                ));
-            }
-        }
-
-        let mut passes = SmallVec::<[PreparedPass; 2]>::new();
-        for (sample, side) in samples {
-            passes.push(PreparedPass::new(
-                mesh,
-                sample,
-                settings.radius,
-                side,
-                &mut self.traversal,
-            ));
-        }
-        let strength = settings.strength.abs() * sample.pressure.clamp(0.0, 1.0);
-        let mut vertices = HashMap::<u32, GrabVertex>::new();
-        for pass in &passes {
-            for &vertex in &pass.vertices {
-                let Some(&position) = mesh.positions.get(vertex as usize) else {
-                    continue;
-                };
-                let falloff = brush_falloff(
-                    position.distance(pass.sample.center) / settings.radius,
-                    settings.falloff,
-                );
-                let unmasked = 1.0
-                    - mesh
-                        .mask
-                        .get(vertex as usize)
-                        .copied()
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0);
-                let influence = (strength * falloff * unmasked).min(1.0);
-                if influence <= f32::EPSILON {
+        let samples = self.gather(mesh, SculptTool::Grab, settings, sample);
+        let mut vertices = Vec::<GrabVertex>::new();
+        self.grab_slots
+            .assign(std::iter::empty(), mesh.positions.len());
+        for (side, sample) in samples.iter().enumerate() {
+            self.weigh(mesh, SculptTool::Grab, settings, sample, side);
+            let pass = &self.passes[side];
+            for (&vertex, local) in pass.vertices.iter().zip(&pass.locals) {
+                if local.influence <= 0.0 {
                     continue;
                 }
-                let entry = vertices.entry(vertex).or_insert(GrabVertex {
-                    base: position,
-                    primary_influence: 0.0,
-                    mirrored_influence: 0.0,
+                let slot = self.grab_slots.get(vertex).unwrap_or_else(|| {
+                    self.grab_slots.insert(vertex, vertices.len() as u32);
+                    vertices.push(GrabVertex {
+                        vertex,
+                        base: local.position,
+                        influences: [0.0; 2],
+                    });
+                    vertices.len() - 1
                 });
-                match pass.side {
-                    PassSide::Primary => entry.primary_influence = influence,
-                    PassSide::Mirrored => entry.mirrored_influence = influence,
-                }
+                vertices[slot].influences[side] = local.influence.min(1.0);
             }
         }
-        let warning = density_warning(mesh, &passes, settings.radius);
-        let stroke = self.active.as_mut().expect("active stroke checked above");
-        stroke.density_checked = true;
-        stroke.warning = warning;
-        if vertices.is_empty() {
-            return false;
-        }
-        stroke.grab = Some(GrabState {
+        let anchored = !vertices.is_empty();
+        let stroke = self.active.as_mut().expect("the stroke is active");
+        stroke.grab = anchored.then_some(GrabState {
             vertices,
-            desired_delta: Vec3::ZERO,
+            delta: Vec3::ZERO,
             symmetry: settings.symmetry,
+            detail: settings
+                .add_detail
+                .then(|| detail_length(settings, &sample)),
         });
-        true
+        anchored
     }
 
     /// Moves an anchored Grab selection without requiring another surface hit.
-    pub fn apply_grab_delta(&mut self, mesh: &mut Mesh, drag_delta: Vec3, pressure: f32) -> bool {
+    pub fn apply_grab_delta(&mut self, mesh: &mut Mesh, drag_delta: Vec3) -> bool {
         self.clear_step_outputs();
-        if !drag_delta.is_finite() || !pressure.is_finite() {
-            return false;
-        }
-        let Some(stroke) = self.active.as_mut() else {
+        let Some(grab) = self
+            .active
+            .as_mut()
+            .and_then(|stroke| stroke.grab.as_mut())
+            .filter(|_| drag_delta.is_finite())
+        else {
             return false;
         };
-        let Some(grab) = stroke.grab.as_mut() else {
+        grab.delta += drag_delta;
+        let delta = grab.delta;
+        let mirrored = grab
+            .symmetry
+            .map_or(delta, |axis| axis.reflect_vector(delta));
+        let detail = grab.detail;
+        let moves = grab
+            .vertices
+            .iter()
+            .map(|grabbed| {
+                let [primary, secondary] = grabbed.influences;
+                // Both sides pull at a vertex near the symmetry plane, which keeps it on the plane.
+                let offset = (delta * primary + mirrored * secondary) / (primary + secondary)
+                    * primary.max(secondary);
+                let current = mesh.positions[grabbed.vertex as usize];
+                (grabbed.vertex, grabbed.base + offset - current)
+            })
+            .collect::<Vec<_>>();
+        let Some(faces) = self.displace(mesh, moves, Mover::Grab) else {
             return false;
         };
-        grab.desired_delta += drag_delta * pressure.clamp(0.0, 1.0);
-        let desired = grab.desired_delta;
-        let mut full = HashMap::with_capacity(grab.vertices.len());
-        for (&vertex, grabbed) in &grab.vertices {
-            let primary = grabbed.primary_influence;
-            let mirrored = grabbed.mirrored_influence;
-            let offset = if primary > 0.0 && mirrored > 0.0 {
-                let reflected = grab
-                    .symmetry
-                    .map_or(desired, |axis| axis.reflect_vector(desired));
-                (desired * primary + reflected * mirrored) / (primary + mirrored)
-                    * primary.max(mirrored)
-            } else if mirrored > 0.0 {
-                grab.symmetry
-                    .map_or(desired, |axis| axis.reflect_vector(desired))
-                    * mirrored
-            } else {
-                desired * primary
-            };
-            let next = grabbed.base + offset;
-            if mesh
-                .positions
-                .get(vertex as usize)
-                .is_some_and(|current| *current != next)
-            {
-                full.insert(vertex, next);
-            }
+        if let Some(detail) = detail {
+            self.split_stretched_faces(mesh, detail, faces);
         }
-        if full.is_empty() {
-            return false;
-        }
+        true
+    }
 
-        let mut accepted = None;
-        for scale in [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125] {
-            let candidates = full
-                .iter()
-                .filter_map(|(&vertex, &target)| {
-                    let grabbed = grab.vertices.get(&vertex)?;
-                    Some((vertex, grabbed.base + (target - grabbed.base) * scale))
-                })
-                .collect::<HashMap<_, _>>();
-            if let Some(faces) = mesh.validated_deformation_candidates(&candidates) {
-                accepted = Some((candidates, faces));
+    /// Splits the faces that the grab has stretched.
+    fn split_stretched_faces(&mut self, mesh: &mut Mesh, detail: f32, mut faces: Vec<u32>) {
+        let face_limit = face_limit(mesh);
+        // Every round can reach the vertices added by the one before.
+        for _ in 0..8 {
+            let slots = &self.grab_slots;
+            let is_grabbed = |mesh: &Mesh, face: u32| {
+                mesh.triangles[face as usize]
+                    .iter()
+                    .any(|&vertex| slots.get(vertex).is_some())
+            };
+            let mut splits = Vec::new();
+            mesh.refine_region(is_grabbed, detail, &mut faces, face_limit, &mut splits);
+            if splits.is_empty() {
                 break;
             }
+            faces.extend(
+                splits
+                    .iter()
+                    .flat_map(|split| &split.faces)
+                    .flat_map(|&(kept, added)| [kept, added]),
+            );
+            self.adopt_splits(mesh, splits);
         }
-        let Some((candidates, faces)) = accepted else {
-            stroke.warning = Some(BLOCKED_WARNING.to_owned());
-            self.blocked = true;
-            return false;
-        };
-        let mut affected = Vec::with_capacity(candidates.len());
-        for (vertex, next) in candidates {
-            let index = vertex as usize;
-            let Some(position) = mesh.positions.get_mut(index) else {
-                continue;
-            };
-            stroke.original.positions.entry(vertex).or_insert(*position);
-            *position = next;
-            affected.push(vertex);
-        }
-        self.updated_vertices = mesh.update_deformed_faces(&faces);
-        self.updated_vertices.extend(affected);
-        self.updated_vertices.sort_unstable();
-        self.updated_vertices.dedup();
-        self.sample_committed = true;
-        true
     }
 
     /// Takes the deduplicated vertex IDs changed by the latest brush sample.
@@ -518,12 +593,6 @@ impl SculptEngine {
     #[must_use]
     pub fn take_updated_vertices(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.updated_vertices)
-    }
-
-    /// Why the latest sample was rejected, if no safe part of it could be applied.
-    #[must_use]
-    pub fn blocked_warning(&self) -> Option<&'static str> {
-        self.blocked.then_some(BLOCKED_WARNING)
     }
 
     /// Returns whether the latest completed sample committed an editable change.
@@ -542,774 +611,743 @@ impl SculptEngine {
         dab_kind: DabKind,
     ) -> bool {
         self.clear_step_outputs();
-        let Some(stroke) = self.active.as_ref() else {
-            return false;
-        };
-        if mesh.positions.is_empty()
-            || !settings.radius.is_finite()
-            || settings.radius <= f32::EPSILON
-            || !settings.strength.is_finite()
-            || settings.strength.abs() <= f32::EPSILON
-            || !sample.center.is_finite()
-            || !sample.normal.is_finite()
-            || !sample.view_direction.is_finite()
-            || !sample.pressure.is_finite()
-            || sample.pressure.clamp(0.0, 1.0) <= 0.0
-        {
+        if self.active.is_none() || tool == SculptTool::Grab || !sample.is_usable(settings) {
             return false;
         }
+        let samples = self.gather(mesh, tool, settings, sample);
+        let inverted = tool.can_invert() && settings.invert ^ sample.invert_modifier;
+        let capped = dab_kind == DabKind::Spatial
+            && tool.can_cap()
+            && settings.accumulation == Accumulation::Capped;
+        let rate = sample.spacing.min(1.0);
 
-        let symmetry_center = stroke.symmetry_center;
-        let mut sample = sample;
-        if let Some(seed_triangle) = mesh.nearest_triangle(sample.center) {
-            sample.seed_triangle = seed_triangle;
-        }
-        let mut samples = SmallVec::<[BrushSample; 2]>::from_slice(&[sample]);
-
-        if let Some(axis) = settings.symmetry {
-            let mirrored_center = axis.reflect_point(sample.center, symmetry_center);
-            if let Some(seed_triangle) = mesh.nearest_triangle(mirrored_center) {
-                samples.push(sample.reflected(axis, symmetry_center, seed_triangle));
-            }
-        }
-
-        let mut passes = SmallVec::<[PreparedPass; 2]>::new();
-        for (index, brush_sample) in samples.into_iter().enumerate() {
-            passes.push(PreparedPass::new(
-                mesh,
-                brush_sample,
-                settings.radius,
-                if index == 0 {
-                    PassSide::Primary
-                } else {
-                    PassSide::Mirrored
-                },
-                &mut self.traversal,
-            ));
-        }
-
-        capture_source_positions(mesh, tool, &passes, &mut self.source_positions);
-
-        if let Some(stroke) = self.active.as_mut()
-            && !stroke.density_checked
-        {
-            stroke.density_checked = true;
-            stroke.warning = density_warning(mesh, &passes, settings.radius);
-        }
-
-        let (frames, staged_planes) = {
-            let stroke = self.active.as_ref().expect("active stroke checked above");
-            prepare_brush_frames(
-                mesh,
-                tool,
-                settings,
-                &passes,
-                &self.source_positions,
-                &stroke.planes,
-            )
-        };
-
-        let channel = (dab_kind == DabKind::Spatial
-            && settings.accumulation == Accumulation::Capped)
-            .then(|| CoverageChannel::for_sample(tool, settings.invert ^ sample.invert_modifier))
-            .flatten();
-        let mut staged_coverage = CoverageMap::new();
-        let mut proposals = ProposedEdits::default();
-        {
-            let stroke = self.active.as_mut().expect("active stroke checked above");
-            let mut coverage = SampleCoverage {
-                channel,
-                committed: &stroke.coverage,
-                staged: &mut staged_coverage,
-            };
-            let context = ProposalContext {
-                mesh,
-                tool,
-                settings,
-                source_positions: &self.source_positions,
-            };
-            propose_passes(&context, &passes, &frames, &mut coverage, &mut proposals);
-        }
-        if tool == SculptTool::Mask {
-            if proposals.masks.is_empty() {
-                return false;
-            }
-            let stroke = self.active.as_mut().expect("active stroke checked above");
-            let mut affected = Vec::with_capacity(proposals.masks.len());
-            for (vertex, next) in proposals.masks {
-                let index = vertex as usize;
-                let Some(value) = mesh.mask.get_mut(index) else {
-                    continue;
+        let mut proposals = Vec::<Proposal>::new();
+        for (side, sample) in samples.iter().enumerate() {
+            self.weigh(mesh, tool, settings, sample, side);
+            let motions = self.motions(mesh, tool, settings, sample, side, inverted);
+            let pass = &self.passes[side];
+            let weighted = pass
+                .vertices
+                .iter()
+                .zip(&pass.locals)
+                .zip(motions)
+                .filter(|((_, local), _)| local.influence > 0.0);
+            for ((&vertex, local), motion) in weighted {
+                let influence = local.influence;
+                let slot = (side != 0).then(|| self.slots.get(vertex)).flatten();
+                let proposal = match slot {
+                    Some(slot) => &mut proposals[slot],
+                    None => {
+                        proposals.push(Proposal {
+                            vertex,
+                            ..Proposal::default()
+                        });
+                        proposals.last_mut().expect("a proposal was just added")
+                    }
                 };
-                if *value == next {
+                proposal.motion.limited += motion.limited * influence;
+                proposal.motion.repeated += motion.repeated * influence;
+                proposal.influence_sum += influence;
+                proposal.influence = proposal.influence.max(influence);
+            }
+            if side + 1 < samples.len() {
+                let vertices = proposals.iter().map(|proposal| proposal.vertex);
+                self.slots.assign(vertices, mesh.positions.len());
+            }
+        }
+
+        if capped {
+            self.select_coverage(tool, inverted, mesh.positions.len());
+        }
+        let amounts = proposals
+            .iter()
+            .map(|proposal| {
+                if capped {
+                    self.cover(proposal.vertex, proposal.influence)
+                } else {
+                    proposal.influence * rate
+                }
+            })
+            .collect::<Vec<_>>();
+
+        if tool == SculptTool::Mask {
+            let direction = if inverted { -1.0 } else { 1.0 };
+            return self.paint_mask(mesh, &proposals, &amounts, direction);
+        }
+        let moves = proposals
+            .iter()
+            .zip(amounts)
+            .map(|(proposal, amount)| {
+                let Motion { limited, repeated } = proposal.motion;
+                let movement = limited * amount + repeated * proposal.influence;
+                (proposal.vertex, movement / proposal.influence_sum)
+            })
+            .collect();
+        self.displace(mesh, moves, Mover::Brush).is_some()
+    }
+
+    /// Collects the vertices below the brush and its mirror image, after splitting the triangles
+    /// there that are too coarse.
+    fn gather(
+        &mut self,
+        mesh: &mut Mesh,
+        tool: SculptTool,
+        settings: &BrushSettings,
+        sample: BrushSample,
+    ) -> Samples {
+        let stroke = self.active.as_ref().expect("the stroke is active");
+        let mut samples = Samples::from_slice(&[sample]);
+        samples.extend(
+            settings
+                .symmetry
+                .and_then(|axis| sample.reflected(axis, stroke.symmetry_center, mesh)),
+        );
+        let add_detail = settings.add_detail && tool != SculptTool::Mask;
+        let detail = if add_detail {
+            detail_length(settings, &sample)
+        } else {
+            f32::INFINITY
+        };
+        let radius = settings.radius;
+        let face_limit = face_limit(mesh);
+        // Splitting on one side can add vertices to the other one, so both start again.
+        for round in 0.. {
+            let mut changed = false;
+            for (side, sample) in samples.iter_mut().enumerate() {
+                if round != 0 {
+                    let nearest = mesh.nearest_triangle(sample.center);
+                    sample.seed_triangle = nearest.unwrap_or(sample.seed_triangle);
+                }
+                let mut coarse_faces = mesh.connected_vertices(
+                    sample.seed_triangle,
+                    sample.center,
+                    radius,
+                    detail,
+                    &mut self.visited,
+                    &mut self.passes[side].vertices,
+                );
+                if coarse_faces.is_empty() || round == 4 {
                     continue;
                 }
-                stroke.original.masks.entry(vertex).or_insert(*value);
-                *value = next;
-                affected.push(vertex);
+                let center = sample.center;
+                let mut splits = Vec::new();
+                mesh.refine_region(
+                    |mesh, face| mesh.face_touches_sphere(face, center, radius),
+                    detail,
+                    &mut coarse_faces,
+                    face_limit,
+                    &mut splits,
+                );
+                changed |= !splits.is_empty();
+                self.adopt_splits(mesh, splits);
             }
-            if affected.is_empty() {
-                return false;
-            }
-            self.commit_coverage(staged_coverage);
-            self.commit_planes(staged_planes);
-            self.updated_vertices = affected;
-            self.sample_committed = true;
-            return true;
-        }
-
-        let candidates = candidate_positions(mesh, &proposals.positions, 1.0);
-        if candidates.is_empty() {
-            return false;
-        }
-        let mut accepted = None;
-        for scale in [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125] {
-            let scaled = if scale == 1.0 {
-                candidates.clone()
-            } else {
-                candidate_positions(mesh, &proposals.positions, scale)
-            };
-            if let Some(faces) = mesh.validated_deformation_candidates(&scaled) {
-                accepted = Some((scale, scaled, faces));
+            if !changed {
                 break;
             }
         }
-        let Some((accepted_scale, candidates, faces)) = accepted else {
-            let stroke = self.active.as_mut().expect("active stroke checked above");
-            stroke.warning = Some(BLOCKED_WARNING.to_owned());
-            self.blocked = true;
-            return false;
-        };
-        let stroke = self.active.as_mut().expect("active stroke checked above");
-        let mut affected = Vec::with_capacity(candidates.len());
-        for (vertex, next) in candidates {
-            let index = vertex as usize;
-            let Some(position) = mesh.positions.get_mut(index) else {
+
+        let stroke = self.active.as_mut().expect("the stroke is active");
+        for (guide, sample) in stroke.guides.iter_mut().zip(&samples) {
+            guide.advance(sample.center, radius);
+        }
+        if !stroke.density_checked {
+            stroke.density_checked = true;
+            let too_coarse = mean_edge_length(mesh, &self.passes[0].vertices)
+                .is_none_or(|length| length * 2.0 > radius);
+            if !add_detail && too_coarse {
+                stroke.warning = Some(COARSE_WARNING);
+            }
+        }
+        samples
+    }
+
+    /// Gives the vertices added by splits the average state of both ends of their edge.
+    fn adopt_splits(&mut self, mesh: &Mesh, splits: Vec<EdgeSplit>) {
+        self.make_room_for_coverage(mesh.positions.len());
+        let stroke = self.active.as_mut().expect("the stroke is active");
+        if mesh.triangles.len() >= FACE_LIMIT {
+            stroke.warning = Some(FACE_LIMIT_WARNING);
+        }
+        if splits.is_empty() {
+            return;
+        }
+        for &EdgeSplit { a, b, vertex, .. } in &splits {
+            if self.covered.contains(a) || self.covered.contains(b) {
+                let coverage = |vertex| {
+                    if self.covered.contains(vertex) {
+                        self.coverage[vertex as usize]
+                    } else {
+                        0.0
+                    }
+                };
+                self.coverage[vertex as usize] = (coverage(a) + coverage(b)) * 0.5;
+                self.covered.insert(vertex);
+            }
+            let Some(grab) = stroke.grab.as_mut() else {
                 continue;
             };
-            if *position == next {
+            let ends = [a, b].map(|end| self.grab_slots.get(end).map(|slot| grab.vertices[slot]));
+            if ends.iter().all(Option::is_none) {
                 continue;
             }
-            if let Some(grabbed) = stroke
-                .grab
-                .as_mut()
-                .and_then(|grab| grab.vertices.get_mut(&vertex))
-            {
-                grabbed.base += next - *position;
+            let [first, second] = [a, b].map(|end| {
+                self.grab_slots
+                    .get(end)
+                    .map_or((mesh.positions[end as usize], [0.0; 2]), |slot| {
+                        let grabbed = grab.vertices[slot];
+                        (grabbed.base, grabbed.influences)
+                    })
+            });
+            self.grab_slots.insert(vertex, grab.vertices.len() as u32);
+            grab.vertices.push(GrabVertex {
+                vertex,
+                base: first.0.midpoint(second.0),
+                influences: [0, 1].map(|side| (first.1[side] + second.1[side]) * 0.5),
+            });
+        }
+        stroke.splits.extend(splits);
+    }
+
+    /// Computes position, normal, area, and influence of the vertices of a pass.
+    fn weigh(
+        &mut self,
+        mesh: &Mesh,
+        tool: SculptTool,
+        settings: &BrushSettings,
+        sample: &BrushSample,
+        side: usize,
+    ) {
+        let pass = &mut self.passes[side];
+        let vertices = &pass.vertices;
+        // The sample normal faces the viewer, who may look at the inside of an open mesh.
+        let [a, b, c] = mesh.triangles[sample.seed_triangle as usize]
+            .map(|vertex| mesh.positions[vertex as usize]);
+        let facing = (b - a).cross(c - a).dot(sample.normal);
+        let orientation = if facing < 0.0 { -1.0 } else { 1.0 };
+        let mut locals = map_items(vertices.len(), |index| {
+            let vertex = vertices[index] as usize;
+            let position = mesh.positions[vertex];
+            let area = mesh.topology.vertex_triangles[vertex]
+                .iter()
+                .map(|&face| {
+                    let [a, b, c] =
+                        mesh.triangles[face as usize].map(|vertex| mesh.positions[vertex as usize]);
+                    (b - a).cross(c - a).length() / 6.0
+                })
+                .sum();
+            let distance = position.distance(sample.center) / settings.radius;
+            let falloff = brush_falloff(distance, settings.hardness);
+            let shape = if tool == SculptTool::Crease {
+                sharp_falloff(distance, settings.hardness)
+            } else {
+                falloff
+            };
+            let unmasked = if tool == SculptTool::Mask {
+                1.0
+            } else {
+                1.0 - mesh.mask[vertex]
+            };
+            Local {
+                position,
+                normal: mesh.normals[vertex] * orientation,
+                area,
+                falloff,
+                influence: settings.strength * sample.pressure.min(1.0) * shape * unmasked,
             }
-            stroke.original.positions.entry(vertex).or_insert(*position);
-            *position = next;
-            affected.push(vertex);
+        });
+        if tool.fades_with_angle() {
+            let normal = brush_frame(&locals, sample).normal;
+            for local in &mut locals {
+                let facing = (local.normal.dot(normal) * 2.0).clamp(0.0, 1.0);
+                local.influence *= facing * facing * (3.0 - 2.0 * facing);
+            }
         }
+        pass.locals = locals;
+    }
+
+    /// How far each vertex of a pass would move at full influence.
+    fn motions(
+        &mut self,
+        mesh: &Mesh,
+        tool: SculptTool,
+        settings: &BrushSettings,
+        sample: &BrushSample,
+        side: usize,
+        inverted: bool,
+    ) -> Vec<Motion> {
+        let radius = settings.radius;
+        let rate = sample.spacing.min(1.0);
+        let direction = if inverted { -1.0 } else { 1.0 };
+        let locals = &self.passes[side].locals;
+        let vertices = &self.passes[side].vertices;
+        let guide = &mut self.active.as_mut().expect("the stroke is active").guides[side];
+        let mut frame = brush_frame(locals, sample);
+        if matches!(tool, SculptTool::Clay | SculptTool::Flatten) {
+            if let Some((_, previous)) = guide.plane.filter(|&(owner, _)| owner == tool) {
+                let blend = 1.0 - 0.75_f32.powf(rate / DAB_SPACING);
+                frame = BrushFrame {
+                    origin: previous.origin.lerp(frame.origin, blend),
+                    normal: previous
+                        .normal
+                        .lerp(frame.normal, blend)
+                        .try_normalize()
+                        .unwrap_or(frame.normal),
+                };
+            }
+            guide.plane = Some((tool, frame));
+        }
+        let limited = |limited: Vec3| Motion {
+            limited,
+            repeated: Vec3::ZERO,
+        };
+        let repeated = |repeated: Vec3| Motion {
+            limited: Vec3::ZERO,
+            repeated,
+        };
+        // From a vertex to the line of the stroke, or to the center of a single dab.
+        let line = guide
+            .direction
+            .and_then(|line| line.reject_from_normalized(frame.normal).try_normalize());
+        let toward_line = |local: &Local| {
+            let across = (sample.center - local.position).reject_from_normalized(frame.normal);
+            line.map_or(across, |line| across.reject_from_normalized(line))
+        };
+        match tool {
+            SculptTool::Grab | SculptTool::Mask => vec![Motion::default(); locals.len()],
+            SculptTool::Draw => {
+                let motion = limited(frame.normal * (direction * radius * PEAK));
+                vec![motion; locals.len()]
+            }
+            SculptTool::Inflate => map_items(locals.len(), |index| {
+                let neighbors = &mesh.topology.vertex_neighbors[vertices[index] as usize];
+                let sum = neighbors
+                    .iter()
+                    .map(|&neighbor| mesh.normals[neighbor as usize])
+                    .sum::<Vec3>();
+                let own = locals[index].normal;
+                let sum = if mesh.normals[vertices[index] as usize].dot(own) < 0.0 {
+                    -sum
+                } else {
+                    sum
+                };
+                let normal = (sum + own).try_normalize().unwrap_or(own);
+                limited(normal * (direction * radius * PEAK))
+            }),
+            SculptTool::Clay => {
+                let top = frame.origin + frame.normal * (direction * radius * 0.25);
+                map_items(locals.len(), |index| {
+                    let height = (top - locals[index].position).dot(frame.normal) * direction;
+                    limited(frame.normal * (direction * height.clamp(0.0, radius * 0.5)))
+                })
+            }
+            SculptTool::Crease => map_items(locals.len(), |index| {
+                let local = &locals[index];
+                let distance = local.position.distance(sample.center) / radius;
+                // The pull reaches further than the sharp groove.
+                let reach = local.falloff
+                    / sharp_falloff(distance, settings.hardness).max(f32::MIN_POSITIVE);
+                Motion {
+                    limited: frame.normal * (-direction * radius * PEAK),
+                    repeated: toward_line(local) * (1.5 * rate * reach),
+                }
+            }),
+            SculptTool::Pinch => map_items(locals.len(), |index| {
+                repeated(toward_line(&locals[index]) * (direction * 2.5 * rate))
+            }),
+            SculptTool::Flatten => map_items(locals.len(), |index| {
+                let height = (frame.origin - locals[index].position).dot(frame.normal);
+                let height = if inverted {
+                    (-height * rate).clamp(-radius * 0.02, radius * 0.02)
+                } else {
+                    height * (3.0 * rate).min(1.0)
+                };
+                repeated(frame.normal * height)
+            }),
+            SculptTool::Smooth | SculptTool::Shrink => {
+                self.pass_slots
+                    .assign(vertices.iter().copied(), mesh.positions.len());
+                let mut movements = smoothed(mesh, vertices, &self.pass_slots, radius, rate);
+                if tool == SculptTool::Smooth {
+                    keep_volume(locals, &mut movements);
+                }
+                movements.into_iter().map(repeated).collect()
+            }
+        }
+    }
+
+    fn make_room_for_coverage(&mut self, vertex_count: usize) {
+        if self.coverage.len() < vertex_count {
+            self.coverage.resize(vertex_count, 0.0);
+        }
+        self.covered.grow(vertex_count);
+    }
+
+    /// Starts the coverage of a capped stroke again when it belongs to another tool or polarity.
+    fn select_coverage(&mut self, tool: SculptTool, inverted: bool, vertex_count: usize) {
+        self.make_room_for_coverage(vertex_count);
+        let stroke = self.active.as_mut().expect("the stroke is active");
+        if stroke.coverage_channel != Some((tool, inverted)) {
+            stroke.coverage_channel = Some((tool, inverted));
+            self.covered.reset(vertex_count);
+        }
+    }
+
+    /// Raises the coverage of a vertex to `influence` and returns by how much.
+    fn cover(&mut self, vertex: u32, influence: f32) -> f32 {
+        let coverage = &mut self.coverage[vertex as usize];
+        if self.covered.insert(vertex) {
+            *coverage = 0.0;
+        }
+        let added = (influence - *coverage).max(0.0);
+        *coverage += added;
+        added
+    }
+
+    fn paint_mask(
+        &mut self,
+        mesh: &mut Mesh,
+        proposals: &[Proposal],
+        amounts: &[f32],
+        direction: f32,
+    ) -> bool {
+        let stroke = self.active.as_mut().expect("the stroke is active");
+        for (proposal, amount) in proposals.iter().zip(amounts) {
+            let vertex = proposal.vertex;
+            let mask = &mut mesh.mask[vertex as usize];
+            let next = (*mask + direction * amount).clamp(0.0, 1.0);
+            // The many small steps of a stroke never add up to exactly nothing or everything.
+            let next = if (next - next.round()).abs() < 1.0e-5 {
+                next.round()
+            } else {
+                next
+            };
+            if *mask == next {
+                continue;
+            }
+            if self.saved.insert(vertex) {
+                stroke.masks.push((vertex, *mask));
+            }
+            *mask = next;
+            self.updated_vertices.push(vertex);
+        }
+        self.sample_committed = !self.updated_vertices.is_empty();
+        self.sample_committed
+    }
+
+    /// Moves vertices, but none so far that a triangle breaks. Returns the changed faces, or nothing
+    /// if no vertex moved.
+    fn displace(
+        &mut self,
+        mesh: &mut Mesh,
+        mut moves: Vec<(u32, Vec3)>,
+        mover: Mover,
+    ) -> Option<Vec<u32>> {
+        moves.retain(|&(vertex, movement)| {
+            let position = mesh.positions[vertex as usize];
+            movement.is_finite() && position + movement != position
+        });
+        if moves.is_empty() {
+            return None;
+        }
+        self.slots.assign(
+            moves.iter().map(|&(vertex, _)| vertex),
+            mesh.positions.len(),
+        );
+        let vertices = moves.iter().map(|&(vertex, _)| vertex).collect::<Vec<_>>();
+        let faces = mesh.faces_around(&vertices);
+        limit_movement(mesh, &self.slots, &mut moves, &faces, mover);
+
+        let stroke = self.active.as_mut().expect("the stroke is active");
+        for &(vertex, movement) in &moves {
+            let position = &mut mesh.positions[vertex as usize];
+            if vertex < stroke.first_added_vertex && self.saved.insert(vertex) {
+                stroke.positions.push((vertex, *position));
+            }
+            *position += movement;
+            if mover == Mover::Brush
+                && let Some(grab) = stroke.grab.as_mut()
+                && let Some(slot) = self.grab_slots.get(vertex)
+            {
+                grab.vertices[slot].base += movement;
+            }
+        }
+        stroke.moved = true;
         self.updated_vertices = mesh.update_deformed_faces(&faces);
-        self.updated_vertices.extend(affected);
-        self.updated_vertices.sort_unstable();
-        self.updated_vertices.dedup();
-        self.commit_coverage_scaled(staged_coverage, accepted_scale);
-        self.commit_planes(staged_planes);
         self.sample_committed = true;
-        true
-    }
-
-    fn commit_coverage(&mut self, staged: CoverageMap) {
-        let Some(stroke) = self.active.as_mut() else {
-            return;
-        };
-        for (key, influence) in staged {
-            let maximum = stroke.coverage.entry(key).or_default();
-            *maximum = maximum.max(influence);
-        }
-    }
-
-    fn commit_coverage_scaled(&mut self, staged: CoverageMap, scale: f32) {
-        let Some(stroke) = self.active.as_mut() else {
-            return;
-        };
-        for (key, requested) in staged {
-            let previous = stroke.coverage.entry(key).or_default();
-            *previous += (requested - *previous).max(0.0) * scale;
-        }
-    }
-
-    fn commit_planes(&mut self, staged: HashMap<PlaneChannel, BrushFrame>) {
-        if let Some(stroke) = self.active.as_mut() {
-            stroke.planes.extend(staged);
-        }
+        Some(faces)
     }
 
     fn clear_step_outputs(&mut self) {
         self.updated_vertices.clear();
-        self.blocked = false;
         self.sample_committed = false;
     }
 
+    /// Finishes the stroke. A stroke that moved nothing also takes back its splits.
     #[must_use]
-    pub fn end_stroke(&mut self, mesh: &Mesh) -> StrokeOutcome {
-        let Some(mut stroke) = self.active.take() else {
+    pub fn end_stroke(&mut self, mesh: &mut Mesh) -> StrokeOutcome {
+        self.clear_step_outputs();
+        let Some(stroke) = self.active.take() else {
             return StrokeOutcome::default();
         };
+        let mut splits = stroke.splits;
+        if !stroke.moved && !splits.is_empty() {
+            for split in splits.iter().rev() {
+                mesh.revert_split(split);
+            }
+            let corners = splits
+                .drain(..)
+                .flat_map(|split| [split.a, split.b])
+                .filter(|&vertex| vertex < stroke.first_added_vertex)
+                .collect::<Vec<_>>();
+            self.updated_vertices = mesh.update_deformed_vertices(&corners);
+        }
         let positions = stroke
-            .original
             .positions
-            .drain()
-            .filter_map(|(vertex, before)| {
-                let after = mesh.positions.get(vertex as usize).copied()?;
-                Some(PositionChange {
-                    vertex,
-                    before,
-                    after,
-                })
+            .into_iter()
+            .map(|(vertex, before)| PositionChange {
+                vertex,
+                before,
+                after: mesh.positions[vertex as usize],
             })
             .collect();
         let masks = stroke
-            .original
             .masks
-            .drain()
-            .filter_map(|(vertex, before)| {
-                let after = mesh.mask.get(vertex as usize).copied()?;
-                Some(MaskChange {
-                    vertex,
-                    before,
-                    after,
-                })
+            .into_iter()
+            .map(|(vertex, before)| MaskChange {
+                vertex,
+                before,
+                after: mesh.mask[vertex as usize],
             })
             .collect();
-        let edit = LocalEdit::new(positions, masks);
         StrokeOutcome {
-            edit,
-            warning: stroke.warning.take(),
+            edit: LocalEdit::new(positions, masks).with_splits(splits, mesh),
+            warning: stroke.warning,
         }
     }
 }
 
-#[derive(Debug)]
-struct PreparedPass {
-    sample: BrushSample,
-    vertices: Vec<u32>,
-    side: PassSide,
-}
-
-struct SampleCoverage<'a> {
-    channel: Option<CoverageChannel>,
-    committed: &'a CoverageMap,
-    staged: &'a mut CoverageMap,
-}
-
-impl SampleCoverage<'_> {
-    fn limited_influence(&mut self, vertex: u32, current: f32) -> f32 {
-        let Some(channel) = self.channel else {
-            return current;
-        };
-        let key = (channel, vertex);
-        let previous = self
-            .committed
-            .get(&key)
-            .copied()
-            .unwrap_or(0.0)
-            .max(self.staged.get(&key).copied().unwrap_or(0.0));
-        if current <= previous {
-            return 0.0;
-        }
-        self.staged.insert(key, current);
-        current - previous
+/// Runs on several threads if there are enough items for it to be faster.
+fn map_items<T: Send>(count: usize, function: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    if count < PARALLEL_THRESHOLD {
+        (0..count).map(function).collect()
+    } else {
+        (0..count).into_par_iter().map(function).collect()
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct ProposalAccumulator {
-    weighted_unit: Vec3,
-    influence_sum: f32,
-    maximum_influence: f32,
+/// The number of faces at which a dab stops splitting.
+fn face_limit(mesh: &Mesh) -> usize {
+    FACE_LIMIT.min(mesh.triangles.len() + MAX_ADDED_FACES)
 }
 
-type ProposalMap = HashMap<u32, Vec3>;
-type MaskProposalMap = HashMap<u32, f32>;
-
-struct ProposalContext<'a> {
-    mesh: &'a Mesh,
-    tool: SculptTool,
-    settings: &'a BrushSettings,
-    source_positions: &'a HashMap<u32, Vec3>,
+/// The longest edge that the brush leaves as it is.
+fn detail_length(settings: &BrushSettings, sample: &BrushSample) -> f32 {
+    // Coordinates far from the origin cannot represent finer triangles.
+    let precision = (sample.center.abs().max_element() + settings.radius) * f32::EPSILON;
+    (settings.radius * DETAIL_PER_RADIUS).max(precision * 256.0)
 }
 
-#[derive(Default)]
-struct ProposedEdits {
-    positions: ProposalMap,
-    masks: MaskProposalMap,
-}
-
-fn propose_passes(
-    context: &ProposalContext<'_>,
-    passes: &[PreparedPass],
-    frames: &[BrushFrame],
-    coverage: &mut SampleCoverage<'_>,
-    output: &mut ProposedEdits,
-) {
-    let mut accumulated = HashMap::<u32, ProposalAccumulator>::new();
-    let mut mask_influence = HashMap::<u32, f32>::new();
-    for (pass, frame) in passes.iter().zip(frames) {
-        propose_pass(context, pass, *frame, &mut accumulated, &mut mask_influence);
-    }
-
-    let inverted = context.settings.invert
-        ^ passes
-            .first()
-            .is_some_and(|pass| pass.sample.invert_modifier);
-    let direction = if inverted { -1.0 } else { 1.0 };
-    if context.tool == SculptTool::Mask {
-        for (vertex, maximum) in mask_influence {
-            let influence = coverage.limited_influence(vertex, maximum);
-            let Some(&before) = context.mesh.mask.get(vertex as usize) else {
-                continue;
-            };
-            let next = (before + direction * influence).clamp(0.0, 1.0);
-            if next != before {
-                output.masks.insert(vertex, next);
-            }
-        }
-        return;
-    }
-
-    for (vertex, accumulated) in accumulated {
-        if accumulated.influence_sum <= f32::EPSILON {
-            continue;
-        }
-        let influence = coverage.limited_influence(vertex, accumulated.maximum_influence);
-        if influence <= f32::EPSILON {
-            continue;
-        }
-        let unit = accumulated.weighted_unit / accumulated.influence_sum;
-        let displacement = unit * influence.min(1.0);
-        if displacement.is_finite() && displacement.length_squared() > f32::EPSILON.powi(2) {
-            output.positions.insert(vertex, displacement);
+/// Estimates the edge length below the brush from some of the vertices there.
+fn mean_edge_length(mesh: &Mesh, vertices: &[u32]) -> Option<f32> {
+    let mut sum = 0.0;
+    let mut count = 0;
+    for &vertex in vertices.iter().step_by((vertices.len() / 256).max(1)) {
+        for &neighbor in &mesh.topology.vertex_neighbors[vertex as usize] {
+            sum += mesh.positions[vertex as usize].distance(mesh.positions[neighbor as usize]);
+            count += 1;
         }
     }
+    (count != 0).then(|| sum / count as f32)
 }
 
-impl PreparedPass {
-    fn new(
-        mesh: &Mesh,
-        sample: BrushSample,
-        radius: f32,
-        side: PassSide,
-        traversal: &mut VertexTraversalScratch,
-    ) -> Self {
-        let mut vertices = Vec::new();
-        mesh.connected_front_facing_vertices(
-            sample.seed_triangle,
-            sample.center,
-            radius,
-            sample.view_direction,
-            traversal,
-            &mut vertices,
-        );
-        Self {
-            sample,
-            vertices,
-            side,
-        }
-    }
-}
-
-fn propose_pass(
-    context: &ProposalContext<'_>,
-    pass: &PreparedPass,
-    frame: BrushFrame,
-    proposals: &mut HashMap<u32, ProposalAccumulator>,
-    mask_influence: &mut HashMap<u32, f32>,
-) {
-    let mesh = context.mesh;
-    let tool = context.tool;
-    let settings = context.settings;
-    let source_positions = context.source_positions;
-    let radius = settings.radius;
-    let pressure = pass.sample.pressure.clamp(0.0, 1.0);
-    let strength = settings.strength.abs() * pressure;
-    if strength <= f32::EPSILON {
-        return;
-    }
-
-    let inverted = settings.invert ^ pass.sample.invert_modifier;
-    let direction = if inverted { -1.0 } else { 1.0 };
-    let brush_normal = frame.normal;
-    let smooth_units =
-        (tool == SculptTool::Smooth).then(|| taubin_smooth_units(mesh, pass, source_positions));
-    let shrink_units =
-        (tool == SculptTool::Shrink).then(|| laplacian_shrink_units(mesh, pass, source_positions));
-    for &vertex in &pass.vertices {
-        let index = vertex as usize;
-        let Some(&position) = source_positions.get(&vertex) else {
-            continue;
-        };
-        let distance = position.distance(pass.sample.center);
-        let weight = brush_falloff(distance / radius, settings.falloff);
-        if weight <= f32::EPSILON {
-            continue;
-        }
-
-        if tool == SculptTool::Mask {
-            let maximum = mask_influence.entry(vertex).or_default();
-            *maximum = maximum.max(strength * weight);
-            continue;
-        }
-
-        let unmasked = 1.0 - mesh.mask.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-        let influence = strength * weight * unmasked;
-        if influence <= f32::EPSILON {
-            continue;
-        }
-
-        let unit_displacement = match tool {
-            // Grab moves its anchored vertices in `apply_grab_delta` instead.
-            SculptTool::Grab => return,
-            SculptTool::Draw => brush_normal * (direction * radius * 0.15),
-            SculptTool::Clay => {
-                let plane_normal = frame.normal;
-                let plane_point =
-                    frame.origin + plane_normal * (direction * settings.radius * 0.15);
-                let signed_plane_distance = (plane_point - position).dot(plane_normal);
-                plane_normal * signed_plane_distance
-            }
-            SculptTool::Crease => {
-                let to_center = pass.sample.center - position;
-                let tangent = to_center - brush_normal * to_center.dot(brush_normal);
-                brush_normal * (direction * radius * 0.15) + tangent * (2.0 / 3.0)
-            }
-            SculptTool::Inflate => {
-                let mut normal = mesh
-                    .normals
-                    .get(index)
-                    .copied()
-                    .unwrap_or(brush_normal)
-                    .normalize_or_zero();
-                if normal.dot(brush_normal) < 0.0 {
-                    normal = -normal;
-                }
-                normal * (direction * radius * 0.15)
-            }
-            SculptTool::Smooth => {
-                let Some(unit) = smooth_units.as_ref().and_then(|units| units.get(&vertex)) else {
-                    continue;
-                };
-                *unit
-            }
-            SculptTool::Shrink => {
-                let Some(unit) = shrink_units.as_ref().and_then(|units| units.get(&vertex)) else {
-                    continue;
-                };
-                *unit
-            }
-            SculptTool::Pinch => {
-                let to_center = pass.sample.center - position;
-                let tangent = to_center - brush_normal * to_center.dot(brush_normal);
-                tangent * direction
-            }
-            SculptTool::Flatten => {
-                let signed_plane_distance = (frame.origin - position).dot(brush_normal);
-                brush_normal * (direction * signed_plane_distance)
-            }
-            SculptTool::Mask => unreachable!("mask is handled before geometry brushes"),
-        };
-
-        if !unit_displacement.is_finite()
-            || unit_displacement.length_squared() <= f32::EPSILON.powi(2)
-        {
-            continue;
-        }
-        let proposal = proposals.entry(vertex).or_default();
-        proposal.weighted_unit += unit_displacement * influence;
-        proposal.influence_sum += influence;
-        proposal.maximum_influence = proposal.maximum_influence.max(influence);
-    }
-}
-
-fn candidate_positions(mesh: &Mesh, proposals: &ProposalMap, scale: f32) -> HashMap<u32, Vec3> {
-    proposals
-        .iter()
-        .filter_map(|(&vertex, &displacement)| {
-            let before = mesh.positions.get(vertex as usize).copied()?;
-            let next = before + displacement * scale;
-            (next != before).then_some((vertex, next))
-        })
-        .collect()
-}
-
-fn prepare_brush_frames(
-    mesh: &Mesh,
-    tool: SculptTool,
-    settings: &BrushSettings,
-    passes: &[PreparedPass],
-    source_positions: &HashMap<u32, Vec3>,
-    committed: &HashMap<PlaneChannel, BrushFrame>,
-) -> (Vec<BrushFrame>, HashMap<PlaneChannel, BrushFrame>) {
-    let mut frames = Vec::with_capacity(passes.len());
-    let mut staged = HashMap::new();
-    for pass in passes {
-        let raw = area_weighted_brush_frame(mesh, settings, pass, source_positions);
-        if matches!(tool, SculptTool::Clay | SculptTool::Flatten) {
-            let channel = PlaneChannel {
-                tool,
-                side: pass.side,
-            };
-            let stable = committed.get(&channel).map_or(raw, |previous| {
-                let mut normal = raw.normal;
-                if normal.dot(previous.normal) < 0.0 {
-                    normal = -normal;
-                }
-                BrushFrame {
-                    origin: previous.origin.lerp(raw.origin, 0.35),
-                    normal: (previous.normal * 0.65 + normal * 0.35).normalize_or_zero(),
-                }
-            });
-            staged.insert(channel, stable);
-            frames.push(stable);
-        } else {
-            frames.push(raw);
-        }
-    }
-    (frames, staged)
-}
-
-fn area_weighted_brush_frame(
-    mesh: &Mesh,
-    settings: &BrushSettings,
-    pass: &PreparedPass,
-    source_positions: &HashMap<u32, Vec3>,
-) -> BrushFrame {
-    let fallback_normal = pass.sample.normal.normalize_or_zero();
-    let mut weighted_position = Vec3::ZERO;
-    let mut weighted_normal = Vec3::ZERO;
+/// The average surface below the brush.
+fn brush_frame(locals: &[Local], sample: &BrushSample) -> BrushFrame {
+    let mut origin = Vec3::ZERO;
+    let mut normal = Vec3::ZERO;
     let mut weight_sum = 0.0;
-    for &vertex in &pass.vertices {
-        let index = vertex as usize;
-        let Some(&position) = source_positions.get(&vertex) else {
-            continue;
-        };
-        let falloff = brush_falloff(
-            position.distance(pass.sample.center) / settings.radius,
-            settings.falloff,
-        );
-        if falloff <= f32::EPSILON {
+    for local in locals {
+        // Surfaces that face away, such as the back of a thin wall, do not count.
+        if local.normal.dot(sample.normal) <= 0.0 {
             continue;
         }
-        let area = vertex_surface_area(mesh, vertex, source_positions);
-        let weight = falloff * area.max(f32::EPSILON);
-        let mut normal = mesh
-            .normals
-            .get(index)
-            .copied()
-            .unwrap_or(fallback_normal)
-            .normalize_or_zero();
-        if normal.dot(fallback_normal) < 0.0 {
-            normal = -normal;
-        }
-        weighted_position += position * weight;
-        weighted_normal += normal * weight;
+        let weight = local.falloff * local.area;
+        origin += (local.position - sample.center) * weight;
+        normal += local.normal * weight;
         weight_sum += weight;
     }
-    if weight_sum <= f32::EPSILON {
-        return BrushFrame {
-            origin: pass.sample.center,
-            normal: fallback_normal,
-        };
-    }
-    let plane_normal = weighted_normal.normalize_or_zero();
     BrushFrame {
-        origin: weighted_position / weight_sum,
-        normal: if plane_normal == Vec3::ZERO {
-            fallback_normal
+        origin: if weight_sum > 0.0 {
+            sample.center + origin / weight_sum
         } else {
-            plane_normal
+            sample.center
         },
+        normal: normal.try_normalize().unwrap_or(sample.normal),
     }
 }
 
-fn source_position(
-    mesh: &Mesh,
-    source_positions: &HashMap<u32, Vec3>,
-    vertex: u32,
-) -> Option<Vec3> {
-    source_positions
-        .get(&vertex)
-        .copied()
-        .or_else(|| mesh.positions.get(vertex as usize).copied())
-}
+/// Repeatedly moves every vertex toward the average of its neighbors and returns the movements.
+///
+/// One pass only evens out neighboring vertices, so the number of passes grows with the number of
+/// triangles below the brush.
+fn smoothed(mesh: &Mesh, vertices: &[u32], slots: &Slots, radius: f32, rate: f32) -> Vec<Vec3> {
+    const STEP: f32 = 0.7;
+    const MAX_PASSES: f32 = 10.0;
+    /// Marks a neighbor outside of the brush, which stays where it is.
+    const FIXED: u32 = 1 << 31;
 
-fn vertex_surface_area(mesh: &Mesh, vertex: u32, source_positions: &HashMap<u32, Vec3>) -> f32 {
-    mesh.topology
-        .vertex_triangles
-        .get(vertex as usize)
-        .into_iter()
-        .flatten()
-        .filter_map(|&face| mesh.triangles.get(face as usize))
-        .filter_map(|triangle| {
-            let [a, b, c] = triangle.map(|index| source_position(mesh, source_positions, index));
-            Some((b? - a?).cross(c? - a?).length() / 6.0)
-        })
-        .sum()
-}
-
-fn taubin_smooth_units(
-    mesh: &Mesh,
-    pass: &PreparedPass,
-    source_positions: &HashMap<u32, Vec3>,
-) -> HashMap<u32, Vec3> {
-    const LAMBDA: f32 = 0.5;
-    const MU: f32 = -0.53;
-
-    let mut first_pass = HashMap::with_capacity(pass.vertices.len());
-    for &vertex in &pass.vertices {
-        if mesh
-            .topology
-            .non_manifold_vertices
-            .get(vertex as usize)
-            .copied()
-            .unwrap_or(true)
-        {
-            continue;
+    let topology = &mesh.topology;
+    let neighbors = map_items(vertices.len(), |index| {
+        let vertex = vertices[index];
+        if topology.non_manifold_vertices[vertex as usize] {
+            return SmallVec::<[u32; 8]>::new();
         }
-        let Some(position) = source_position(mesh, source_positions, vertex) else {
-            continue;
-        };
-        let neighbors = smoothing_neighbors(mesh, vertex);
-        if neighbors.is_empty() {
-            continue;
-        }
-        let average = neighbors
+        let on_boundary = topology.boundary_vertices[vertex as usize];
+        topology.vertex_neighbors[vertex as usize]
             .iter()
-            .filter_map(|&neighbor| source_position(mesh, source_positions, neighbor))
-            .sum::<Vec3>()
-            / neighbors.len() as f32;
-        first_pass.insert(vertex, position + (average - position) * LAMBDA);
-    }
-
-    let mut units = HashMap::with_capacity(first_pass.len());
-    for (&vertex, &first_position) in &first_pass {
-        let neighbors = smoothing_neighbors(mesh, vertex);
-        if neighbors.is_empty() {
-            continue;
-        }
-        let average = neighbors
-            .iter()
-            .filter_map(|&neighbor| {
-                first_pass
-                    .get(&neighbor)
-                    .copied()
-                    .or_else(|| source_position(mesh, source_positions, neighbor))
+            // The rim of an open mesh is a line of its own, which the inside must not pull in.
+            .filter(|&&neighbor| {
+                !on_boundary || topology.faces_at_edge(vertex, neighbor).len() == 1
             })
-            .sum::<Vec3>()
-            / neighbors.len() as f32;
-        let Some(original) = source_position(mesh, source_positions, vertex) else {
-            continue;
-        };
-        units.insert(
-            vertex,
-            (first_position - original) + (average - first_position) * MU,
-        );
-    }
-    units
-}
-
-fn laplacian_shrink_units(
-    mesh: &Mesh,
-    pass: &PreparedPass,
-    source_positions: &HashMap<u32, Vec3>,
-) -> HashMap<u32, Vec3> {
-    let mut units = HashMap::with_capacity(pass.vertices.len());
-    for &vertex in &pass.vertices {
-        let Some(position) = source_positions.get(&vertex).copied() else {
-            continue;
-        };
-        let Some(neighbors) = mesh.topology.vertex_neighbors.get(vertex as usize) else {
-            continue;
-        };
-        if neighbors.is_empty() {
-            continue;
-        }
-        let average = neighbors
-            .iter()
-            .filter_map(|neighbor| source_positions.get(neighbor))
-            .copied()
-            .sum::<Vec3>()
-            / neighbors.len() as f32;
-        units.insert(vertex, average - position);
-    }
-    units
-}
-
-fn smoothing_neighbors(mesh: &Mesh, vertex: u32) -> Vec<u32> {
-    let Some(neighbors) = mesh.topology.vertex_neighbors.get(vertex as usize) else {
-        return Vec::new();
-    };
-    if !mesh
-        .topology
-        .boundary_vertices
-        .get(vertex as usize)
-        .copied()
-        .unwrap_or(false)
-    {
-        return neighbors.to_vec();
-    }
-    neighbors
-        .iter()
-        .copied()
-        .filter(|&neighbor| {
-            let edge = if vertex < neighbor {
-                (vertex, neighbor)
-            } else {
-                (neighbor, vertex)
-            };
-            mesh.topology
-                .edge_faces
-                .get(&edge)
-                .is_some_and(|faces| faces.len() == 1)
-        })
-        .collect()
-}
-
-fn density_warning(mesh: &Mesh, passes: &[PreparedPass], radius: f32) -> Option<String> {
-    let mut edges = HashSet::new();
-    let mut lengths = Vec::new();
-    for pass in passes {
-        // A brush smaller than the triangle below it reaches no vertices at all.
-        let seed = mesh.triangles.get(pass.sample.seed_triangle as usize);
-        let vertices = match seed {
-            Some(seed) if pass.vertices.is_empty() => seed.as_slice(),
-            _ => &pass.vertices,
-        };
-        for &vertex in vertices {
-            let Some(neighbors) = mesh.topology.vertex_neighbors.get(vertex as usize) else {
-                continue;
-            };
-            for &neighbor in neighbors {
-                let edge = if vertex < neighbor {
-                    (vertex, neighbor)
-                } else {
-                    (neighbor, vertex)
-                };
-                if edges.insert(edge)
-                    && let (Some(a), Some(b)) = (
-                        mesh.positions.get(edge.0 as usize),
-                        mesh.positions.get(edge.1 as usize),
-                    )
-                {
-                    let length = a.distance(*b);
-                    if length.is_finite() && length > f32::EPSILON {
-                        lengths.push(length);
+            .map(|&neighbor| {
+                slots
+                    .get(neighbor)
+                    .map_or(neighbor | FIXED, |slot| slot as u32)
+            })
+            .collect()
+    });
+    let start = map_items(vertices.len(), |index| {
+        mesh.positions[vertices[index] as usize]
+    });
+    let edge_length = mean_edge_length(mesh, vertices).unwrap_or(radius);
+    let passes = (0.026 * (radius / edge_length).powi(2) * rate / DAB_SPACING)
+        .round()
+        .clamp(1.0, MAX_PASSES) as usize;
+    let mut positions = start.clone();
+    for _ in 0..passes {
+        positions = map_items(vertices.len(), |index| {
+            let position = positions[index];
+            let neighbors = &neighbors[index];
+            if neighbors.is_empty() {
+                return position;
+            }
+            let sum = neighbors
+                .iter()
+                .map(|&neighbor| {
+                    if neighbor & FIXED == 0 {
+                        positions[neighbor as usize]
+                    } else {
+                        mesh.positions[(neighbor & !FIXED) as usize]
                     }
-                }
+                })
+                .sum::<Vec3>();
+            position.lerp(sum / neighbors.len() as f32, STEP)
+        });
+    }
+    for (position, start) in positions.iter_mut().zip(start) {
+        *position -= start;
+    }
+    positions
+}
+
+/// Smoothing makes round shapes smaller. This moves the smoothed vertices back by the average loss,
+/// but none further than it moved itself, so that flat areas stay flat.
+fn keep_volume(locals: &[Local], movements: &mut [Vec3]) {
+    let mut volume = 0.0;
+    let mut surface = 0.0;
+    for (local, movement) in locals.iter().zip(movements.iter()) {
+        let weight = local.area * local.influence;
+        volume += movement.dot(local.normal) * weight;
+        surface += weight;
+    }
+    if surface <= 0.0 {
+        return;
+    }
+    let mean = volume / surface;
+    for (local, movement) in locals.iter().zip(movements) {
+        let own = movement.dot(local.normal).abs();
+        *movement -= local.normal * mean.clamp(-own, own);
+    }
+}
+
+/// Shortens the movement of the vertices of every triangle that would fold over or collapse. The
+/// rest of the brush is not affected.
+///
+/// A grab may fold the surface: it moves smoothly as a whole, so dragging it back unfolds it.
+/// Holding back single vertices would crumple it instead.
+fn limit_movement(
+    mesh: &mut Mesh,
+    slots: &Slots,
+    moves: &mut [(u32, Vec3)],
+    faces: &[u32],
+    mover: Mover,
+) {
+    /// After this many halvings a vertex stays where it is.
+    const MAX_HALVINGS: u8 = 4;
+
+    let mut halvings = Vec::new();
+    let mut unchecked = faces.to_vec();
+    let mut shortened = Vec::<u32>::new();
+    loop {
+        let folds = |&face: &u32| {
+            let triangle = mesh.triangles[face as usize];
+            let before = triangle.map(|vertex| mesh.positions[vertex as usize]);
+            // A triangle that is already broken must not hold back the brush.
+            if !positions_form_valid_triangle(before) {
+                return false;
+            }
+            let after = triangle.map(|vertex| {
+                let movement = slots.get(vertex).map_or(Vec3::ZERO, |slot| moves[slot].1);
+                mesh.positions[vertex as usize] + movement
+            });
+            let normal = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a);
+            !positions_form_valid_triangle(after)
+                || (mover == Mover::Brush && normal(before).dot(normal(after)) <= 0.0)
+        };
+        let folded = if unchecked.len() < PARALLEL_THRESHOLD {
+            unchecked.iter().copied().filter(folds).collect::<Vec<_>>()
+        } else {
+            unchecked.par_iter().copied().filter(folds).collect()
+        };
+        if folded.is_empty() {
+            return;
+        }
+        halvings.resize(moves.len(), 0_u8);
+        shortened.clear();
+        for vertex in folded
+            .iter()
+            .flat_map(|&face| mesh.triangles[face as usize])
+        {
+            if let Some(slot) = slots.get(vertex)
+                && halvings[slot] <= MAX_HALVINGS
+            {
+                shortened.push(vertex);
             }
         }
+        shortened.sort_unstable();
+        shortened.dedup();
+        if shortened.is_empty() {
+            return;
+        }
+        for &vertex in &shortened {
+            let slot = slots
+                .get(vertex)
+                .expect("only moved vertices are shortened");
+            halvings[slot] += 1;
+            if halvings[slot] > MAX_HALVINGS {
+                moves[slot].1 = Vec3::ZERO;
+            } else {
+                moves[slot].1 *= 0.5;
+            }
+        }
+        unchecked = mesh.faces_around(&shortened);
     }
-    if lengths.is_empty() {
-        return None;
-    }
-    lengths.sort_by(f32::total_cmp);
-    let median = lengths[lengths.len() / 2];
-    (radius < median * 2.0).then(|| {
-        "Brush is undersampled by this mesh; increase its radius or voxel-remesh a closed mesh at finer resolution"
-            .to_owned()
-    })
+}
+
+/// Falls off to a point instead of a round top.
+fn sharp_falloff(normalized_distance: f32, hardness: f32) -> f32 {
+    let core = hardness.clamp(0.0, 0.95);
+    let falloff = 1.0 - ((normalized_distance - core) / (1.0 - core)).clamp(0.0, 1.0);
+    falloff * falloff
 }
 
 /// Smooth radial brush weight with an optional hard inner core.
@@ -1331,1252 +1369,774 @@ pub fn brush_falloff(normalized_distance: f32, hardness: f32) -> f32 {
     1.0 - smoothstep
 }
 
-fn capture_source_positions(
-    mesh: &Mesh,
-    tool: SculptTool,
-    passes: &[PreparedPass],
-    source: &mut HashMap<u32, Vec3>,
-) {
-    let selected_count = passes.iter().map(|pass| pass.vertices.len()).sum();
-    source.clear();
-    source.reserve(selected_count);
-    for pass in passes {
-        for &vertex in &pass.vertices {
-            if let Some(&position) = mesh.positions.get(vertex as usize) {
-                source.entry(vertex).or_insert(position);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        history::{History, HistoryAction, HistoryEntry, MeshSnapshot},
+        voxel_remesh::{VoxelRemeshSettings, voxel_remesh},
+    };
+    use std::{sync::Arc, time::Instant};
+
+    /// A square in the XY plane around the origin.
+    fn grid(cells: usize, size: f32, height: impl Fn(f32, f32) -> f32) -> Mesh {
+        let row = cells + 1;
+        let mut positions = Vec::with_capacity(row * row);
+        for y in 0..row {
+            for x in 0..row {
+                let [x, y] = [x, y].map(|step| (step as f32 / cells as f32 - 0.5) * size);
+                positions.push(Vec3::new(x, y, height(x, y)));
             }
-            if matches!(tool, SculptTool::Smooth | SculptTool::Shrink)
-                && let Some(neighbors) = mesh.topology.vertex_neighbors.get(vertex as usize)
-            {
-                for &neighbor in neighbors {
-                    if let Some(&position) = mesh.positions.get(neighbor as usize) {
-                        source.entry(neighbor).or_insert(position);
+        }
+        let mut triangles = Vec::with_capacity(cells * cells * 2);
+        for y in 0..cells {
+            for x in 0..cells {
+                let a = (y * row + x) as u32;
+                let (b, c, d) = (a + 1, a + row as u32, a + row as u32 + 1);
+                triangles.extend([[a, b, d], [a, d, c]]);
+            }
+        }
+        Mesh::new(positions, triangles).unwrap()
+    }
+
+    fn flat(cells: usize) -> Mesh {
+        grid(cells, 4.0, |_, _| 0.0)
+    }
+
+    /// A closed ball made from a cube.
+    fn ball(cells: usize, radius: f32) -> Mesh {
+        let mut mesh = cube(cells);
+        for position in &mut mesh.positions {
+            *position = position.normalize() * radius;
+        }
+        mesh.rebuild();
+        mesh
+    }
+
+    /// A cube from -1 to 1 whose sides are divided into cells.
+    fn cube(cells: usize) -> Mesh {
+        let mut builder = crate::mesh::TriangleSoupBuilder::default();
+        let at = |step: usize| step as f32 / cells as f32 * 2.0 - 1.0;
+        for axis in 0..3 {
+            for side in [-1.0, 1.0] {
+                for u in 0..cells {
+                    for v in 0..cells {
+                        let point = |u: usize, v: usize| {
+                            let mut point = Vec3::ZERO;
+                            point[axis] = side;
+                            point[(axis + 1) % 3] = at(u);
+                            point[(axis + 2) % 3] = at(v);
+                            point
+                        };
+                        let [a, b, c, d] = [
+                            point(u, v),
+                            point(u + 1, v),
+                            point(u + 1, v + 1),
+                            point(u, v + 1),
+                        ];
+                        let faces = [[a, b, c], [a, c, d]];
+                        for [a, b, c] in faces {
+                            builder.push_triangle(if side > 0.0 { [a, b, c] } else { [a, c, b] });
+                        }
                     }
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::history::{History, HistoryAction, HistoryEntry};
-    use std::time::Instant;
-
-    fn grid() -> Mesh {
-        let positions = vec![
-            Vec3::new(-1.0, -1.0, 0.0),
-            Vec3::new(0.0, -1.0, 0.0),
-            Vec3::new(1.0, -1.0, 0.0),
-            Vec3::new(-1.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(-1.0, 1.0, 0.0),
-            Vec3::new(0.0, 1.0, 0.0),
-            Vec3::new(1.0, 1.0, 0.0),
-        ];
-        let triangles = vec![
-            [0, 1, 4],
-            [0, 4, 3],
-            [1, 2, 5],
-            [1, 5, 4],
-            [3, 4, 7],
-            [3, 7, 6],
-            [4, 5, 8],
-            [4, 8, 7],
-        ];
-        Mesh::new(positions, triangles).expect("valid grid")
+        builder.finish().unwrap().0
     }
 
-    fn octahedron() -> Mesh {
-        Mesh::new(
-            vec![
-                Vec3::X,
-                Vec3::Y,
-                Vec3::NEG_X,
-                Vec3::NEG_Y,
-                Vec3::Z,
-                Vec3::NEG_Z,
-            ],
-            vec![
-                [4, 0, 1],
-                [4, 1, 2],
-                [4, 2, 3],
-                [4, 3, 0],
-                [5, 1, 0],
-                [5, 2, 1],
-                [5, 3, 2],
-                [5, 0, 3],
-            ],
-        )
-        .expect("valid octahedron")
-    }
-
-    /// The grid and a copy of it far away.
-    fn two_grids() -> Mesh {
-        let one = grid();
-        let count = one.positions.len() as u32;
-        let mut positions = one.positions.clone();
-        positions.extend(
-            one.positions
-                .iter()
-                .map(|&position| position + Vec3::X * 50.0),
-        );
-        let mut triangles = one.triangles.clone();
-        triangles.extend(
-            one.triangles
-                .iter()
-                .map(|face| face.map(|vertex| vertex + count)),
-        );
-        Mesh::new(positions, triangles).unwrap()
-    }
-
-    fn sample(center: Vec3, seed_triangle: u32) -> BrushSample {
-        BrushSample {
-            center,
-            normal: Vec3::Z,
-            view_direction: Vec3::NEG_Z,
-            seed_triangle,
-            pressure: 1.0,
-            invert_modifier: false,
-        }
-    }
-
-    fn test_settings() -> BrushSettings {
+    fn settings(tool: SculptTool, radius: f32) -> BrushSettings {
         BrushSettings {
-            radius: 2.1,
-            strength: 1.0,
-            falloff: 0.0,
+            radius,
+            strength: tool.default_strength(),
+            hardness: tool.default_hardness(),
             invert: false,
             symmetry: None,
-            accumulation: Accumulation::Capped,
+            accumulation: if tool.can_cap() && tool != SculptTool::Clay {
+                Accumulation::Capped
+            } else {
+                Accumulation::Accumulate
+            },
+            add_detail: true,
         }
     }
 
-    fn volume(mesh: &Mesh) -> f32 {
+    /// Dabs along a line seen from +Z, like a stroke with the mouse.
+    fn dabs(
+        engine: &mut SculptEngine,
+        mesh: &mut Mesh,
+        tool: SculptTool,
+        settings: &BrushSettings,
+        [from, to]: [Vec3; 2],
+        spacing: f32,
+    ) {
+        let steps = (from.distance(to) / (settings.radius * spacing)).round() as usize;
+        for step in 0..=steps {
+            let point = from.lerp(to, step as f32 / steps.max(1) as f32);
+            if let Some(hit) = mesh.raycast(point + Vec3::Z * 100.0, Vec3::NEG_Z) {
+                let sample = BrushSample::from_hit(&hit, 1.0, false, spacing);
+                engine.apply_sample(mesh, tool, settings, sample, DabKind::Spatial);
+            }
+        }
+    }
+
+    fn stroke(
+        mesh: &mut Mesh,
+        tool: SculptTool,
+        settings: &BrushSettings,
+        line: [Vec3; 2],
+    ) -> StrokeOutcome {
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(mesh);
+        dabs(&mut engine, mesh, tool, settings, line, DAB_SPACING);
+        engine.end_stroke(mesh)
+    }
+
+    const LINE: [Vec3; 2] = [Vec3::new(-0.6, 0.0, 0.0), Vec3::new(0.6, 0.0, 0.0)];
+
+    fn height_at(mesh: &Mesh, x: f32, y: f32) -> f32 {
+        mesh.raycast(Vec3::new(x, y, 100.0), Vec3::NEG_Z)
+            .unwrap()
+            .position
+            .z
+    }
+
+    fn volume(mesh: &Mesh) -> f64 {
         mesh.triangles
             .iter()
             .map(|triangle| {
-                let [a, b, c] = triangle.map(|vertex| mesh.positions[vertex as usize]);
+                let [a, b, c] = triangle.map(|vertex| mesh.positions[vertex as usize].as_dvec3());
                 a.dot(b.cross(c)) / 6.0
             })
-            .sum::<f32>()
-            .abs()
-    }
-
-    fn coverage_mesh() -> Mesh {
-        let mut mesh = grid();
-        mesh.positions[4].z = 0.35;
-        let _ = mesh.rebuild();
-        mesh
-    }
-
-    fn coverage_settings() -> BrushSettings {
-        BrushSettings {
-            radius: 2.1,
-            strength: 0.1,
-            falloff: 0.95,
-            invert: false,
-            symmetry: None,
-            accumulation: Accumulation::Capped,
-        }
-    }
-
-    fn editable_state(mesh: &Mesh) -> (Vec<Vec3>, Vec<f32>) {
-        (mesh.positions.clone(), mesh.mask.clone())
-    }
-
-    fn assert_editable_mesh_eq(actual: &Mesh, expected: &Mesh) {
-        assert_eq!(actual.positions, expected.positions);
-        assert_eq!(actual.triangles, expected.triangles);
-        assert_eq!(actual.mask, expected.mask);
+            .sum()
     }
 
     #[test]
     fn falloff_has_stable_center_and_edge_values() {
-        assert_eq!(brush_falloff(0.0, 0.0), 1.0);
-        assert_eq!(brush_falloff(1.0, 0.0), 0.0);
-        assert_eq!(brush_falloff(1.5, 0.5), 0.0);
-        assert_eq!(brush_falloff(0.25, 0.5), 1.0);
-        assert!((brush_falloff(0.5, 0.0) - 0.5).abs() < 1.0e-6);
+        assert_eq!(brush_falloff(0.0, 0.3), 1.0);
+        assert_eq!(brush_falloff(0.29, 0.3), 1.0);
+        assert_eq!(brush_falloff(1.0, 0.3), 0.0);
+        assert_eq!(brush_falloff(f32::NAN, 0.3), 0.0);
+        assert!(brush_falloff(0.5, 0.0) > brush_falloff(0.7, 0.0));
     }
 
     #[test]
-    fn spatial_dab_tools_do_not_accumulate_until_the_next_stroke() {
-        let tools = [
-            SculptTool::Draw,
-            SculptTool::Clay,
-            SculptTool::Crease,
-            SculptTool::Inflate,
-            SculptTool::Smooth,
-            SculptTool::Shrink,
-            SculptTool::Pinch,
-            SculptTool::Flatten,
-            SculptTool::Mask,
-        ];
-        for tool in tools {
-            let mut mesh = coverage_mesh();
-            let settings = coverage_settings();
-            let brush_sample = sample(mesh.positions[4], 0);
-            let mut engine = SculptEngine::default();
-            engine.begin_stroke(&mesh);
-
-            assert!(
-                engine.apply_sample(&mut mesh, tool, &settings, brush_sample, DabKind::Spatial,),
-                "{tool} first spatial dab"
-            );
-            let after_first = editable_state(&mesh);
-            assert!(
-                !engine.apply_sample(&mut mesh, tool, &settings, brush_sample, DabKind::Spatial,),
-                "{tool} repeated spatial dab"
-            );
-            assert_eq!(editable_state(&mesh), after_first, "{tool} retrace");
-
-            assert!(!engine.end_stroke(&mesh).edit.is_empty());
-            engine.begin_stroke(&mesh);
-            assert!(
-                engine.apply_sample(&mut mesh, tool, &settings, brush_sample, DabKind::Spatial,),
-                "{tool} next stroke"
-            );
-        }
-    }
-
-    #[test]
-    fn accumulating_spatial_and_timed_dabs_keep_building_up() {
-        for tool in [
-            SculptTool::Draw,
-            SculptTool::Clay,
-            SculptTool::Crease,
-            SculptTool::Inflate,
-            SculptTool::Smooth,
-            SculptTool::Shrink,
-            SculptTool::Pinch,
-            SculptTool::Flatten,
-            SculptTool::Mask,
-        ] {
-            let mut mesh = coverage_mesh();
-            let mut settings = coverage_settings();
-            settings.accumulation = Accumulation::Accumulate;
-            let brush_sample = sample(mesh.positions[4], 0);
-            let mut engine = SculptEngine::default();
-            engine.begin_stroke(&mesh);
-
-            assert!(engine.apply_sample(
-                &mut mesh,
-                tool,
-                &settings,
-                brush_sample,
-                DabKind::Spatial,
-            ));
-            let after_first = editable_state(&mesh);
-            assert!(
-                engine.apply_sample(&mut mesh, tool, &settings, brush_sample, DabKind::Spatial,),
-                "{tool} second accumulating spatial dab"
-            );
-            assert_ne!(editable_state(&mesh), after_first, "{tool} accumulation");
-
-            let after_spatial = editable_state(&mesh);
-            assert!(
-                engine.apply_sample(&mut mesh, tool, &settings, brush_sample, DabKind::Timed,),
-                "{tool} timed dab"
-            );
-            assert_ne!(editable_state(&mesh), after_spatial, "{tool} timed buildup");
-        }
-    }
-
-    #[test]
-    fn accumulating_spatial_and_timed_samples_have_identical_effects() {
-        for tool in [
-            SculptTool::Draw,
-            SculptTool::Clay,
-            SculptTool::Crease,
-            SculptTool::Inflate,
-            SculptTool::Smooth,
-            SculptTool::Shrink,
-            SculptTool::Pinch,
-            SculptTool::Flatten,
-            SculptTool::Mask,
-        ] {
-            let mut spatial = coverage_mesh();
-            let mut timed = spatial.clone();
-            let mut settings = coverage_settings();
-            settings.accumulation = Accumulation::Accumulate;
-            let brush_sample = sample(spatial.positions[4], 0);
-            let mut spatial_engine = SculptEngine::default();
-            let mut timed_engine = SculptEngine::default();
-            spatial_engine.begin_stroke(&spatial);
-            timed_engine.begin_stroke(&timed);
-
-            assert!(spatial_engine.apply_sample(
-                &mut spatial,
-                tool,
-                &settings,
-                brush_sample,
-                DabKind::Spatial,
-            ));
-            assert!(timed_engine.apply_sample(
-                &mut timed,
-                tool,
-                &settings,
-                brush_sample,
-                DabKind::Timed,
-            ));
-            assert_eq!(editable_state(&spatial), editable_state(&timed), "{tool}");
-        }
-    }
-
-    #[test]
-    fn spatial_coverage_tracks_tool_polarity_pressure_and_masking() {
-        let settings = coverage_settings();
-        let mut mesh = coverage_mesh();
-        let brush_sample = sample(mesh.positions[4], 0);
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Smooth,
-            &settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-        let after_smooth = editable_state(&mesh);
-        let mut inverted = brush_sample;
-        inverted.invert_modifier = true;
-        assert!(!engine.apply_sample(
-            &mut mesh,
-            SculptTool::Smooth,
-            &settings,
-            inverted,
-            DabKind::Spatial,
-        ));
-        assert_eq!(editable_state(&mesh), after_smooth);
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &settings,
-            inverted,
-            DabKind::Spatial,
-        ));
-
-        let mut pressure_mesh = grid();
-        let mut pressure_sample = sample(Vec3::ZERO, 0);
-        pressure_sample.pressure = 0.25;
-        let mut pressure_engine = SculptEngine::default();
-        pressure_engine.begin_stroke(&pressure_mesh);
-        assert!(pressure_engine.apply_sample(
-            &mut pressure_mesh,
-            SculptTool::Draw,
-            &settings,
-            pressure_sample,
-            DabKind::Spatial,
-        ));
-        let first_height = pressure_mesh.positions[4].z;
-        pressure_sample.pressure = 0.5;
-        assert!(pressure_engine.apply_sample(
-            &mut pressure_mesh,
-            SculptTool::Draw,
-            &settings,
-            pressure_sample,
-            DabKind::Spatial,
-        ));
-        assert!((pressure_mesh.positions[4].z - first_height * 2.0).abs() < 1.0e-6);
-        assert!(!pressure_engine.apply_sample(
-            &mut pressure_mesh,
-            SculptTool::Draw,
-            &settings,
-            pressure_sample,
-            DabKind::Spatial,
-        ));
-
-        let mut masked = grid();
-        masked.mask[4] = 0.5;
-        let mut masked_engine = SculptEngine::default();
-        masked_engine.begin_stroke(&masked);
-        assert!(masked_engine.apply_sample(
-            &mut masked,
-            SculptTool::Draw,
-            &settings,
-            sample(Vec3::ZERO, 0),
-            DabKind::Spatial,
-        ));
-        assert!((masked.positions[4].z - first_height * 2.0).abs() < 1.0e-6);
-    }
-
-    #[test]
-    fn mirrored_spatial_passes_share_coverage() {
-        let mut regular = grid();
-        let mut mirrored = grid();
-        let settings = coverage_settings();
-        let mut symmetry_settings = settings;
-        symmetry_settings.symmetry = Some(SymmetryAxis::X);
-        let brush_sample = sample(Vec3::new(0.1, 0.0, 0.0), 0);
-        let mut regular_engine = SculptEngine::default();
-        let mut mirrored_engine = SculptEngine::default();
-        regular_engine.begin_stroke(&regular);
-        mirrored_engine.begin_stroke(&mirrored);
-
-        assert!(regular_engine.apply_sample(
-            &mut regular,
-            SculptTool::Mask,
-            &settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-        assert!(mirrored_engine.apply_sample(
-            &mut mirrored,
-            SculptTool::Mask,
-            &symmetry_settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-        assert_eq!(mirrored.mask, regular.mask);
-    }
-
-    #[test]
-    fn rejected_spatial_sample_does_not_consume_coverage() {
-        let mut mesh = grid();
-        let mut settings = test_settings();
-        settings.falloff = 1.0;
-        settings.strength = 0.1;
-        let mut brush_sample = sample(Vec3::ZERO, 0);
-        brush_sample.normal = Vec3::NAN;
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-
-        assert!(!engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-        brush_sample.normal = Vec3::Z;
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-    }
-
-    #[test]
-    fn one_spatial_click_records_one_history_entry_in_each_accumulation_mode() {
+    fn draw_has_the_same_height_on_every_mesh_and_with_every_spacing() {
         for accumulation in [Accumulation::Capped, Accumulation::Accumulate] {
-            let mut mesh = grid();
-            let before = mesh.clone();
-            let mut engine = SculptEngine::default();
-            let mut settings = coverage_settings();
-            settings.accumulation = accumulation;
-            engine.begin_stroke(&mesh);
-            assert!(engine.apply_sample(
+            let mut heights = Vec::new();
+            for cells in [2, 60, 160] {
+                for spacing in [DAB_SPACING, DAB_SPACING * 2.5] {
+                    let mut mesh = flat(cells);
+                    let settings = BrushSettings {
+                        accumulation,
+                        ..settings(SculptTool::Draw, 0.5)
+                    };
+                    let mut engine = SculptEngine::default();
+                    engine.begin_stroke(&mesh);
+                    dabs(
+                        &mut engine,
+                        &mut mesh,
+                        SculptTool::Draw,
+                        &settings,
+                        LINE,
+                        spacing,
+                    );
+                    let _ = engine.end_stroke(&mut mesh);
+                    heights.push(height_at(&mesh, 0.0, 0.0) / settings.radius);
+                }
+            }
+            let (low, high) = heights
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(low, high), &height| {
+                    (low.min(height), high.max(height))
+                });
+            assert!(low > 0.15 && high < 0.25, "{accumulation:?} {heights:?}");
+            assert!(high - low < 0.1 * high, "{accumulation:?} {heights:?}");
+        }
+    }
+
+    #[test]
+    fn capped_strokes_stop_at_their_peak_and_the_next_stroke_adds_to_it() {
+        let mut mesh = flat(40);
+        let settings = settings(SculptTool::Draw, 0.5);
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(&mesh);
+        for _ in 0..4 {
+            dabs(
+                &mut engine,
                 &mut mesh,
                 SculptTool::Draw,
                 &settings,
-                sample(Vec3::ZERO, 0),
-                DabKind::Spatial,
-            ));
-            let outcome = engine.end_stroke(&mesh);
-            let mut history = History::default();
-            assert!(history.record(HistoryEntry::Local(outcome.edit)));
-
-            assert!(matches!(
-                history.undo(&mut mesh),
-                HistoryAction::Local { .. }
-            ));
-            assert_editable_mesh_eq(&mesh, &before);
-            assert!(matches!(history.undo(&mut mesh), HistoryAction::Empty));
+                LINE,
+                DAB_SPACING,
+            );
         }
+        let _ = engine.end_stroke(&mut mesh);
+        let first = height_at(&mesh, 0.0, 0.0);
+        assert!((first / 0.5 - 0.2).abs() < 0.02, "{first}");
+        let _ = stroke(&mut mesh, SculptTool::Draw, &settings, LINE);
+        assert!(height_at(&mesh, 0.0, 0.0) > first * 1.7);
     }
 
     #[test]
-    fn a_full_mask_prevents_deformation() {
-        let mut mesh = grid();
-        mesh.mask[4] = 1.0;
-        let before = mesh.positions[4];
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &test_settings(),
-            sample(Vec3::ZERO, 0),
-            DabKind::Spatial,
-        ));
-        assert_eq!(mesh.positions[4], before);
-        assert!(mesh.positions.iter().any(|position| position.z > 0.0));
-    }
-
-    #[test]
-    fn symmetry_mirrors_brush_deformation() {
-        let mut mesh = grid();
-        let mut settings = test_settings();
-        settings.radius = 0.8;
-        settings.falloff = 0.4;
-        settings.symmetry = Some(SymmetryAxis::X);
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &settings,
-            sample(Vec3::new(1.0, 0.0, 0.0), 2),
-            DabKind::Spatial,
-        ));
-        assert!(mesh.positions[5].z > 0.0);
-        assert_eq!(mesh.positions[3].z, mesh.positions[5].z);
-    }
-
-    #[test]
-    fn replacing_the_mesh_of_an_object_keeps_its_symmetry_plane() {
-        let mut mesh = grid();
-        let mut engine = SculptEngine::default();
-        engine.reset_for_document(&mesh);
-        mesh.positions[5].x = 3.0;
-        engine.reset_for_mesh();
-        assert_eq!(engine.symmetry_center, Some(Vec3::ZERO));
-        engine.reset_for_document(&mesh);
-        assert_eq!(engine.symmetry_center, Some(Vec3::X));
-    }
-
-    #[test]
-    fn inversion_reverses_an_inflate_brush() {
-        let mut outward = grid();
-        let mut inward = grid();
-        let settings = test_settings();
-        let mut normal_engine = SculptEngine::default();
-        let mut inverse_engine = SculptEngine::default();
-        normal_engine.begin_stroke(&outward);
-        inverse_engine.begin_stroke(&inward);
-        let normal_sample = sample(Vec3::ZERO, 0);
-        let mut inverse_sample = normal_sample;
-        inverse_sample.invert_modifier = true;
-
-        normal_engine.apply_sample(
-            &mut outward,
-            SculptTool::Inflate,
-            &settings,
-            normal_sample,
-            DabKind::Spatial,
-        );
-        inverse_engine.apply_sample(
-            &mut inward,
-            SculptTool::Inflate,
-            &settings,
-            inverse_sample,
-            DabKind::Spatial,
-        );
-
-        assert!(outward.positions[4].z > 0.0);
-        assert_eq!(outward.positions[4].z, -inward.positions[4].z);
-    }
-
-    #[test]
-    fn clay_adds_and_subtracts_while_flattening_to_its_local_plane() {
-        let mut added = grid();
-        let mut subtracted = grid();
-        let mut settings = test_settings();
-        settings.radius = 0.75;
-        settings.strength = 0.5;
-        let mut add_engine = SculptEngine::default();
-        let mut subtract_engine = SculptEngine::default();
-        add_engine.begin_stroke(&added);
-        subtract_engine.begin_stroke(&subtracted);
-        let add_sample = sample(Vec3::ZERO, 0);
-        let mut subtract_sample = add_sample;
-        subtract_sample.invert_modifier = true;
-
-        assert!(add_engine.apply_sample(
-            &mut added,
-            SculptTool::Clay,
-            &settings,
-            add_sample,
-            DabKind::Spatial,
-        ));
-        assert!(subtract_engine.apply_sample(
-            &mut subtracted,
-            SculptTool::Clay,
-            &settings,
-            subtract_sample,
-            DabKind::Spatial,
-        ));
-        assert!(added.positions[4].z > 0.0);
-        assert_eq!(added.positions[4].z, -subtracted.positions[4].z);
-
-        let mut uneven = grid();
-        uneven.positions[4].z = 0.4;
-        let _ = uneven.rebuild();
-        let mut planar_settings = test_settings();
-        planar_settings.falloff = 0.95;
-        let center = uneven.positions[4];
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&uneven);
-        assert!(engine.apply_sample(
-            &mut uneven,
-            SculptTool::Clay,
-            &planar_settings,
-            sample(center, 0),
-            DabKind::Spatial,
-        ));
-        let minimum = uneven
-            .positions
-            .iter()
-            .map(|position| position.z)
-            .fold(f32::INFINITY, f32::min);
-        let maximum = uneven
-            .positions
-            .iter()
-            .map(|position| position.z)
-            .fold(f32::NEG_INFINITY, f32::max);
-        assert!(maximum - minimum < 1.0e-5);
-    }
-
-    #[test]
-    fn crease_builds_ridges_and_grooves_while_always_pinching_inward() {
-        let mut ridge = grid();
-        let mut groove = grid();
-        let mut settings = test_settings();
-        settings.radius = 1.1;
-        settings.strength = 0.2;
-        settings.falloff = 0.95;
-        let mut ridge_engine = SculptEngine::default();
-        let mut groove_engine = SculptEngine::default();
-        ridge_engine.begin_stroke(&ridge);
-        groove_engine.begin_stroke(&groove);
-        let ridge_sample = sample(Vec3::ZERO, 0);
-        let mut groove_sample = ridge_sample;
-        groove_sample.invert_modifier = true;
-
-        assert!(ridge_engine.apply_sample(
-            &mut ridge,
-            SculptTool::Crease,
-            &settings,
-            ridge_sample,
-            DabKind::Spatial,
-        ));
-        assert!(groove_engine.apply_sample(
-            &mut groove,
-            SculptTool::Crease,
-            &settings,
-            groove_sample,
-            DabKind::Spatial,
-        ));
-        assert!(ridge.positions[4].z > 0.0);
-        assert_eq!(ridge.positions[4].z, -groove.positions[4].z);
-        assert!(ridge.positions[5].x < 1.0);
-        assert!(groove.positions[5].x < 1.0);
-        assert_eq!(ridge.positions[5].x, groove.positions[5].x);
-    }
-
-    #[test]
-    fn clay_and_crease_scale_linearly_with_pressure() {
-        for tool in [SculptTool::Clay, SculptTool::Crease] {
-            let mut low = grid();
-            let mut high = grid();
-            let mut settings = test_settings();
-            settings.radius = 0.75;
-            settings.strength = 1.0;
-            let mut low_engine = SculptEngine::default();
-            let mut high_engine = SculptEngine::default();
-            low_engine.begin_stroke(&low);
-            high_engine.begin_stroke(&high);
-            let mut low_sample = sample(Vec3::ZERO, 0);
-            low_sample.pressure = 0.25;
-            let mut high_sample = low_sample;
-            high_sample.pressure = 0.5;
-
-            assert!(low_engine.apply_sample(
-                &mut low,
-                tool,
-                &settings,
-                low_sample,
-                DabKind::Spatial,
-            ));
-            assert!(high_engine.apply_sample(
-                &mut high,
-                tool,
-                &settings,
-                high_sample,
-                DabKind::Spatial,
-            ));
-            assert!((high.positions[4].z - low.positions[4].z * 2.0).abs() < 1.0e-6);
-        }
-    }
-
-    #[test]
-    fn ineffective_pressure_cannot_deform() {
-        for tool in [SculptTool::Clay, SculptTool::Crease] {
-            for pressure in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-                let mut mesh = octahedron();
-                let before = mesh.clone();
-                let mut settings = test_settings();
-                settings.radius = 1.2;
-                let mut brush_sample = sample(Vec3::splat(1.0 / 3.0), 0);
-                brush_sample.pressure = pressure;
-                let mut engine = SculptEngine::default();
-                engine.begin_stroke(&mesh);
-
-                assert!(!engine.apply_sample(
-                    &mut mesh,
-                    tool,
-                    &settings,
-                    brush_sample,
-                    DabKind::Spatial,
-                ));
-                assert!(!engine.take_sample_committed());
-                assert_editable_mesh_eq(&mesh, &before);
-                assert_eq!(engine.end_stroke(&mesh), StrokeOutcome::default());
+    fn inverting_reverses_the_tools_that_can_be_inverted() {
+        for (tool, sign) in [
+            (SculptTool::Draw, 1.0),
+            (SculptTool::Clay, 1.0),
+            (SculptTool::Inflate, 1.0),
+            (SculptTool::Crease, -1.0),
+        ] {
+            for invert in [false, true] {
+                let mut mesh = flat(40);
+                let settings = BrushSettings {
+                    invert,
+                    ..settings(tool, 0.5)
+                };
+                let _ = stroke(&mut mesh, tool, &settings, LINE);
+                let height = height_at(&mesh, 0.0, 0.0) * if invert { -sign } else { sign };
+                assert!(height > 0.05, "{tool} {invert} {height}");
             }
         }
     }
 
     #[test]
-    fn clay_and_crease_respect_full_partial_masks_and_symmetry() {
-        for tool in [SculptTool::Clay, SculptTool::Crease] {
-            let mut fully_masked = grid();
-            fully_masked.mask[4] = 1.0;
-            let before = fully_masked.positions.clone();
-            let mut settings = test_settings();
-            settings.radius = 0.75;
-            settings.strength = 0.5;
-            let mut engine = SculptEngine::default();
-            engine.begin_stroke(&fully_masked);
-            assert!(!engine.apply_sample(
-                &mut fully_masked,
-                tool,
-                &settings,
-                sample(Vec3::ZERO, 0),
-                DabKind::Spatial,
-            ));
-            assert_eq!(fully_masked.positions, before);
+    fn clay_fills_low_areas_and_leaves_high_ones() {
+        let step = |x: f32, _: f32| if x > 0.0 { 0.2 } else { 0.0 };
+        let mut mesh = grid(80, 4.0, step);
+        let settings = settings(SculptTool::Clay, 0.5);
+        let _ = stroke(&mut mesh, SculptTool::Clay, &settings, LINE);
+        let low = height_at(&mesh, -0.3, 0.0);
+        let high = height_at(&mesh, 0.3, 0.0) - 0.2;
+        assert!(low > 0.05 && high >= -1.0e-6 && low > high, "{low} {high}");
+    }
 
-            let mut unmasked = grid();
-            let mut partially_masked = grid();
-            partially_masked.mask[4] = 0.5;
-            let mut unmasked_engine = SculptEngine::default();
-            let mut partial_engine = SculptEngine::default();
-            unmasked_engine.begin_stroke(&unmasked);
-            partial_engine.begin_stroke(&partially_masked);
-            assert!(unmasked_engine.apply_sample(
-                &mut unmasked,
-                tool,
-                &settings,
-                sample(Vec3::ZERO, 0),
-                DabKind::Spatial,
-            ));
-            assert!(partial_engine.apply_sample(
-                &mut partially_masked,
-                tool,
-                &settings,
-                sample(Vec3::ZERO, 0),
-                DabKind::Spatial,
-            ));
-            assert!(
-                (partially_masked.positions[4].z - unmasked.positions[4].z * 0.5).abs() < 1.0e-6
-            );
-
-            let mut symmetric = grid();
-            let mut symmetry_settings = settings;
-            symmetry_settings.radius = 0.8;
-            symmetry_settings.symmetry = Some(SymmetryAxis::X);
-            let mut symmetry_engine = SculptEngine::default();
-            symmetry_engine.begin_stroke(&symmetric);
-            assert!(symmetry_engine.apply_sample(
-                &mut symmetric,
-                tool,
-                &symmetry_settings,
-                sample(Vec3::X * 0.8, 2),
-                DabKind::Spatial,
-            ));
-            assert!(symmetric.positions[5].z > 0.0);
-            assert_eq!(symmetric.positions[3].z, symmetric.positions[5].z);
-            assert_eq!(symmetric.positions[3].x, -symmetric.positions[5].x);
+    #[test]
+    fn crease_is_sharp_and_equally_deep_along_the_stroke() {
+        let mut mesh = flat(2);
+        let settings = settings(SculptTool::Crease, 0.5);
+        let _ = stroke(&mut mesh, SculptTool::Crease, &settings, LINE);
+        let depths = (-8..=8)
+            .map(|step| -height_at(&mesh, step as f32 * 0.05, 0.0) / settings.radius)
+            .collect::<Vec<_>>();
+        let mean = depths.iter().sum::<f32>() / depths.len() as f32;
+        assert!(mean > 0.14, "{depths:?}");
+        for depth in &depths {
+            assert!((depth / mean - 1.0).abs() < 0.12, "{depths:?}");
         }
+        let side = -height_at(&mesh, 0.0, 0.1) / settings.radius;
+        assert!(side < mean * 0.7, "a groove must not have a flat bottom");
     }
 
     #[test]
-    fn clay_and_crease_fixed_strokes_have_exact_undo_and_redo() {
-        for tool in [SculptTool::Clay, SculptTool::Crease] {
-            let mut mesh = grid();
-            let before = mesh.clone();
-            let mut settings = test_settings();
-            settings.radius = 0.75;
-            settings.strength = 0.5;
-            let mut engine = SculptEngine::default();
-            engine.begin_stroke(&mesh);
-            assert!(engine.apply_sample(
-                &mut mesh,
-                tool,
-                &settings,
-                sample(Vec3::ZERO, 0),
-                DabKind::Spatial,
-            ));
-            let outcome = engine.end_stroke(&mesh);
-            assert!(!outcome.edit.is_empty());
-            let after = mesh.clone();
-            let mut history = History::default();
-            assert!(history.record(HistoryEntry::Local(outcome.edit)));
-
-            assert!(matches!(
-                history.undo(&mut mesh),
-                HistoryAction::Local { .. }
-            ));
-            assert_editable_mesh_eq(&mesh, &before);
-            assert!(matches!(
-                history.redo(&mut mesh),
-                HistoryAction::Local { .. }
-            ));
-            assert_editable_mesh_eq(&mesh, &after);
+    fn pinch_pulls_across_the_stroke_and_not_along_it() {
+        let mut mesh = flat(80);
+        let before = mesh.positions.clone();
+        let settings = BrushSettings {
+            add_detail: false,
+            ..settings(SculptTool::Pinch, 0.5)
+        };
+        let _ = stroke(&mut mesh, SculptTool::Pinch, &settings, LINE);
+        let (mut across, mut along) = (0.0_f32, 0.0_f32);
+        for (before, after) in before.iter().zip(&mesh.positions) {
+            if before.x.abs() < 0.3 && before.y.abs() < 0.4 {
+                across = across.max(before.y.abs() - after.y.abs());
+                along = along.max((after.x - before.x).abs());
+            }
         }
+        assert!(across > 0.05, "{across}");
+        assert!(along < across * 0.15, "{along} {across}");
     }
 
     #[test]
-    fn smoothing_reduces_a_local_peak() {
-        let mut mesh = grid();
-        mesh.positions[4].z = 1.0;
-        let _ = mesh.rebuild();
-        let before = mesh.positions[4].z;
-        let center = mesh.positions[4];
-        let mut settings = test_settings();
-        settings.radius = 0.75;
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Smooth,
-            &settings,
-            sample(center, 0),
-            DabKind::Spatial,
-        ));
-        assert!(mesh.positions[4].z < before);
+    fn flatten_levels_bumps() {
+        let bumps = |x: f32, y: f32| 0.04 * (x * 12.0).sin() * (y * 12.0).sin();
+        let mut mesh = grid(80, 4.0, bumps);
+        let settings = settings(SculptTool::Flatten, 0.6);
+        let before = roughness(&mesh);
+        let _ = stroke(&mut mesh, SculptTool::Flatten, &settings, LINE);
+        assert!(roughness(&mesh) < before * 0.5);
     }
 
-    #[test]
-    fn shrink_uses_the_full_one_ring_laplacian_displacement() {
-        let mut mesh = grid();
-        mesh.positions[4].z = 1.0;
-        let _ = mesh.rebuild();
-        let source_positions = mesh
+    /// The mean height difference to a flat surface around the center.
+    fn roughness(mesh: &Mesh) -> f32 {
+        let heights = mesh
             .positions
             .iter()
-            .copied()
-            .enumerate()
-            .map(|(vertex, position)| (vertex as u32, position))
-            .collect::<HashMap<_, _>>();
-        let pass = PreparedPass {
-            sample: sample(mesh.positions[4], 0),
-            vertices: vec![4],
-            side: PassSide::Primary,
-        };
-        let neighbors = &mesh.topology.vertex_neighbors[4];
-        let expected = neighbors
+            .filter(|position| position.x.abs() < 0.3 && position.y.abs() < 0.12)
+            .map(|position| position.z)
+            .collect::<Vec<_>>();
+        let mean = heights.iter().sum::<f32>() / heights.len() as f32;
+        heights
             .iter()
-            .map(|&neighbor| mesh.positions[neighbor as usize])
-            .sum::<Vec3>()
-            / neighbors.len() as f32
-            - mesh.positions[4];
-
-        let units = laplacian_shrink_units(&mesh, &pass, &source_positions);
-
-        assert!(units[&4].abs_diff_eq(expected, 1.0e-6));
+            .map(|height| (height - mean).abs())
+            .sum::<f32>()
+            / heights.len() as f32
     }
 
     #[test]
-    fn shrink_loses_more_volume_than_smooth_without_changing_topology() {
-        let original = octahedron();
-        let mut smooth = original.clone();
-        let mut shrink = original.clone();
-        let mut settings = test_settings();
-        settings.radius = 3.0;
-        settings.strength = 0.5;
-        settings.falloff = 1.0;
-        let brush_sample = sample(Vec3::ZERO, 0);
-        let mut smooth_engine = SculptEngine::default();
-        let mut shrink_engine = SculptEngine::default();
-        smooth_engine.begin_stroke(&smooth);
-        shrink_engine.begin_stroke(&shrink);
-
-        assert!(smooth_engine.apply_sample(
-            &mut smooth,
-            SculptTool::Smooth,
-            &settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-        assert!(shrink_engine.apply_sample(
-            &mut shrink,
-            SculptTool::Shrink,
-            &settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-
-        assert!(volume(&shrink) < volume(&smooth));
-        assert_eq!(shrink.positions.len(), original.positions.len());
-        assert_eq!(shrink.triangles, original.triangles);
-    }
-
-    #[test]
-    fn shrink_is_neutral_when_the_brush_is_inverted() {
-        let mut normal = coverage_mesh();
-        let mut inverted = normal.clone();
-        let settings = coverage_settings();
-        let normal_sample = sample(normal.positions[4], 0);
-        let mut inverted_sample = normal_sample;
-        inverted_sample.invert_modifier = true;
-        let mut normal_engine = SculptEngine::default();
-        let mut inverted_engine = SculptEngine::default();
-        normal_engine.begin_stroke(&normal);
-        inverted_engine.begin_stroke(&inverted);
-
-        assert!(normal_engine.apply_sample(
-            &mut normal,
-            SculptTool::Shrink,
-            &settings,
-            normal_sample,
-            DabKind::Spatial,
-        ));
-        assert!(inverted_engine.apply_sample(
-            &mut inverted,
-            SculptTool::Shrink,
-            &settings,
-            inverted_sample,
-            DabKind::Spatial,
-        ));
-
-        assert_eq!(normal.positions, inverted.positions);
-    }
-
-    #[test]
-    fn mask_brush_adds_and_inverted_mask_brush_erases() {
-        let mut mesh = grid();
-        let settings = test_settings();
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-        let mut brush_sample = sample(Vec3::ZERO, 0);
-
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Mask,
-            &settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-        assert!(mesh.mask[4] > 0.0);
-
-        brush_sample.invert_modifier = true;
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Mask,
-            &settings,
-            brush_sample,
-            DabKind::Spatial,
-        ));
-        assert_eq!(mesh.mask[4], 0.0);
-        let outcome = engine.end_stroke(&mesh);
-        assert!(outcome.edit.is_empty());
-    }
-
-    #[test]
-    fn stroke_records_each_original_vertex_once_across_samples() {
-        let mut mesh = grid();
-        let before = mesh.positions.clone();
-        let settings = test_settings();
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-
-        engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &settings,
-            sample(Vec3::ZERO, 0),
-            DabKind::Spatial,
-        );
-        engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &settings,
-            sample(Vec3::ZERO, 0),
-            DabKind::Spatial,
-        );
-        let outcome = engine.end_stroke(&mesh);
-
-        assert!(!outcome.edit.positions.is_empty());
-        assert!(
-            outcome
-                .edit
-                .positions
-                .windows(2)
-                .all(|changes| changes[0].vertex < changes[1].vertex)
-        );
-        for change in &outcome.edit.positions {
-            assert_eq!(change.before, before[change.vertex as usize]);
-            assert_eq!(change.after, mesh.positions[change.vertex as usize]);
+    fn smooth_removes_bumps_on_coarse_and_dense_meshes() {
+        for cells in [60, 150] {
+            let bumps = |x: f32, y: f32| 0.03 * (x * 25.0).sin() * (y * 25.0).sin();
+            let mut mesh = grid(cells, 4.0, bumps);
+            let settings = settings(SculptTool::Smooth, 0.5);
+            let before = roughness(&mesh);
+            let _ = stroke(&mut mesh, SculptTool::Smooth, &settings, LINE);
+            let after = roughness(&mesh);
+            assert!(after < before * 0.4, "{cells}: {before} -> {after}");
         }
     }
 
     #[test]
-    fn fixed_topology_step_limits_a_degenerate_position_edit_before_refreshing_derived_data() {
-        let mut mesh = grid();
-        let before_positions = mesh.positions.clone();
-        let before_normals = mesh.normals.clone();
-        let mut settings = test_settings();
-        settings.falloff = 1.0;
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Pinch,
-            &settings,
-            sample(Vec3::ZERO, 0),
-            DabKind::Spatial,
-        ));
-
-        assert_ne!(mesh.positions, before_positions);
-        assert_eq!(mesh.normals, before_normals);
-        assert!(!engine.take_updated_vertices().is_empty());
-        assert!(engine.blocked_warning().is_none());
-        assert!(!engine.end_stroke(&mesh).edit.is_empty());
+    fn smooth_keeps_the_volume_that_shrink_removes() {
+        let original = ball(16, 1.0);
+        let lost = |tool| {
+            let mut mesh = original.clone();
+            for _ in 0..4 {
+                let _ = stroke(&mut mesh, tool, &settings(tool, 0.6), LINE);
+            }
+            (volume(&original) - volume(&mesh)) / volume(&original)
+        };
+        let (smooth, shrink) = (lost(SculptTool::Smooth), lost(SculptTool::Shrink));
+        assert!(smooth.abs() < 0.003, "{smooth}");
+        assert!(
+            shrink > 0.005 && shrink > smooth.abs() * 3.0,
+            "{shrink} {smooth}"
+        );
     }
 
     #[test]
-    fn anchored_grab_uses_press_selection_and_total_pointer_displacement() {
-        let mut mesh = grid();
-        let before = mesh.positions.clone();
-        let settings = test_settings();
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-        assert!(engine.anchor_grab(&mesh, &settings, sample(Vec3::ZERO, 0)));
-
-        assert!(engine.apply_grab_delta(&mut mesh, Vec3::new(0.25, 0.0, 0.0), 1.0));
-        assert!(mesh.positions[4].x > before[4].x);
-        assert!(engine.apply_grab_delta(&mut mesh, Vec3::new(-0.25, 0.0, 0.0), 1.0));
-        assert_eq!(mesh.positions, before);
-        assert!(engine.end_stroke(&mesh).edit.is_empty());
-    }
-
-    #[test]
-    fn grab_symmetry_cancels_axis_motion_on_the_plane() {
-        let mut mesh = grid();
-        let mut settings = test_settings();
-        settings.symmetry = Some(SymmetryAxis::X);
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-        assert!(engine.anchor_grab(&mesh, &settings, sample(Vec3::ZERO, 0)));
-        assert!(engine.apply_grab_delta(&mut mesh, Vec3::new(0.25, 0.2, 0.0), 1.0));
-
-        assert!(mesh.positions[4].x.abs() < 1.0e-6);
-        assert!(mesh.positions[4].y > 0.0);
-    }
-
-    #[test]
-    fn temporary_smoothing_rebases_an_active_grab_anchor() {
-        let mut mesh = grid();
-        let mut settings = test_settings();
-        settings.accumulation = Accumulation::Accumulate;
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-        assert!(engine.anchor_grab(&mesh, &settings, sample(Vec3::ZERO, 0)));
-        assert!(engine.apply_grab_delta(&mut mesh, Vec3::new(0.25, 0.0, 0.0), 1.0));
-
-        let positions_before_smooth = mesh.positions.clone();
-        let bases_before = engine
-            .active
-            .as_ref()
-            .and_then(|stroke| stroke.grab.as_ref())
-            .unwrap()
-            .vertices
-            .iter()
-            .map(|(&vertex, grabbed)| (vertex, grabbed.base))
-            .collect::<HashMap<_, _>>();
-        assert!(engine.apply_sample(
+    fn smoothing_an_edge_leaves_the_flat_sides_flat() {
+        let mut mesh = cube(20);
+        let line = [Vec3::new(1.0, -0.4, 0.0), Vec3::new(1.0, 0.4, 0.0)];
+        let _ = stroke(
             &mut mesh,
             SculptTool::Smooth,
-            &settings,
-            sample(Vec3::ZERO, 0),
-            DabKind::Spatial,
-        ));
+            &settings(SculptTool::Smooth, 0.5),
+            line,
+        );
+        assert!(
+            mesh.positions
+                .iter()
+                .all(|position| position.max_element() < 1.003)
+        );
+        assert!(height_at(&mesh, 0.99, 0.0) < 0.99);
+    }
 
-        let grab = engine
-            .active
-            .as_ref()
-            .and_then(|stroke| stroke.grab.as_ref())
-            .unwrap();
-        for (&vertex, grabbed) in &grab.vertices {
-            let smooth_delta =
-                mesh.positions[vertex as usize] - positions_before_smooth[vertex as usize];
-            assert!(
-                grabbed
-                    .base
-                    .abs_diff_eq(bases_before[&vertex] + smooth_delta, 1.0e-6)
+    #[test]
+    fn grab_follows_the_pointer_and_splits_what_it_stretches() {
+        let mut mesh = cube(1);
+        let settings = settings(SculptTool::Grab, 0.5);
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(&mesh);
+        let hit = mesh.raycast(Vec3::Z * 10.0, Vec3::NEG_Z).unwrap();
+        let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
+        assert!(engine.anchor_grab(&mut mesh, &settings, sample));
+        let anchored_faces = mesh.triangles.len();
+        for _ in 0..20 {
+            assert!(engine.apply_grab_delta(&mut mesh, Vec3::new(0.0, 0.0, 0.075)));
+        }
+        let outcome = engine.end_stroke(&mut mesh);
+        let top = height_at(&mesh, 0.0, 0.0);
+        assert!((top - 2.5).abs() < 0.015, "{top}");
+        assert!(mesh.triangles.len() > anchored_faces * 3 / 2);
+        // The rest of the cube is still made of its large triangles.
+        assert!(mesh.triangles.len() < 20_000, "{}", mesh.triangles.len());
+        assert!(outcome.warning.is_none());
+        let longest = mesh
+            .topology
+            .edges
+            .iter()
+            .map(|&(a, b)| [a, b].map(|vertex| mesh.positions[vertex as usize]))
+            .filter(|[a, b]| a.z > 1.05 && b.z > 1.05)
+            .map(|[a, b]| a.distance(b))
+            .fold(0.0, f32::max);
+        assert!(longest < 0.06, "{longest}");
+    }
+
+    #[test]
+    fn grab_can_drag_the_surface_over_itself_and_back() {
+        let mut mesh = grid(20, 4.0, |x, y| (x * 5.0).sin() * (y * 5.0).cos() * 0.1);
+        let settings = settings(SculptTool::Grab, 0.5);
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(&mesh);
+        let hit = mesh.raycast(Vec3::Z * 10.0, Vec3::NEG_Z).unwrap();
+        let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
+        assert!(engine.anchor_grab(&mut mesh, &settings, sample));
+        let anchored = mesh.positions.clone();
+        let faces = mesh.triangles.len();
+        for direction in [1.0, -1.0] {
+            for _ in 0..30 {
+                engine.apply_grab_delta(&mut mesh, Vec3::new(0.04 * direction, 0.0, 0.0));
+            }
+        }
+        assert!(
+            mesh.triangles.len() < faces * 4,
+            "{faces} {}",
+            mesh.triangles.len()
+        );
+        for (before, after) in anchored.iter().zip(&mesh.positions) {
+            assert!(before.distance(*after) < 1.0e-3, "{before} {after}");
+        }
+        mesh.validate().unwrap();
+        let _ = engine.end_stroke(&mut mesh);
+    }
+
+    #[test]
+    fn smoothing_during_a_grab_does_not_jump_back() {
+        let mut mesh = flat(40);
+        let settings = settings(SculptTool::Grab, 0.5);
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(&mesh);
+        let hit = mesh.raycast(Vec3::Z * 10.0, Vec3::NEG_Z).unwrap();
+        let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
+        assert!(engine.anchor_grab(&mut mesh, &settings, sample));
+        assert!(engine.apply_grab_delta(&mut mesh, Vec3::Z * 0.4));
+        let smooth = super::tests::settings(SculptTool::Smooth, 0.5);
+        for _ in 0..5 {
+            dabs(
+                &mut engine,
+                &mut mesh,
+                SculptTool::Smooth,
+                &smooth,
+                LINE,
+                DAB_SPACING,
             );
         }
+        let smoothed = height_at(&mesh, 0.0, 0.0);
+        assert!(smoothed < 0.38, "{smoothed}");
+        assert!(engine.apply_grab_delta(&mut mesh, Vec3::Z * 0.001));
+        assert!((height_at(&mesh, 0.0, 0.0) - smoothed).abs() < 0.005);
+        let _ = engine.end_stroke(&mut mesh);
     }
 
     #[test]
-    fn taubin_smoothing_keeps_more_volume_than_a_full_laplacian_step() {
-        let mut mesh = octahedron();
-        let before = volume(&mesh);
-        let mut settings = test_settings();
-        settings.radius = 3.0;
-        settings.falloff = 1.0;
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Smooth,
-            &settings,
-            sample(Vec3::ZERO, 0),
-            DabKind::Spatial,
-        ));
-
-        assert!(volume(&mesh) > before * 0.4);
-    }
-
-    #[test]
-    fn undersampled_brush_reports_one_non_blocking_warning() {
-        let mut mesh = grid();
-        let mut settings = test_settings();
-        settings.radius = 0.25;
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &settings,
-            sample(Vec3::ZERO, 0),
-            DabKind::Spatial,
-        ));
-        let outcome = engine.end_stroke(&mesh);
-        assert!(outcome.warning.is_some());
-        assert!(!outcome.edit.is_empty());
-    }
-
-    #[test]
-    fn a_dab_starts_at_the_triangle_nearest_to_its_center() {
-        let settings = test_settings();
-        let center = Vec3::new(0.6, 0.3, 0.0);
-        let dab = |seed| {
-            let mut mesh = two_grids();
-            let mut engine = SculptEngine::default();
-            engine.begin_stroke(&mesh);
-            assert!(engine.apply_sample(
-                &mut mesh,
-                SculptTool::Draw,
-                &settings,
-                sample(center, seed),
-                DabKind::Spatial,
-            ));
-            mesh.positions
+    fn grab_symmetry_keeps_the_middle_on_the_plane() {
+        let mut mesh = flat(40);
+        let settings = BrushSettings {
+            symmetry: Some(SymmetryAxis::X),
+            ..settings(SculptTool::Grab, 0.5)
         };
-        let nearest = two_grids().nearest_triangle(center).unwrap();
-        let other_component = two_grids().triangles.len() as u32 - 1;
-        assert_eq!(dab(other_component), dab(nearest));
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(&mesh);
+        let hit = mesh.raycast(Vec3::new(0.2, 0.0, 9.0), Vec3::NEG_Z).unwrap();
+        let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
+        assert!(engine.anchor_grab(&mut mesh, &settings, sample));
+        assert!(engine.apply_grab_delta(&mut mesh, Vec3::new(0.05, 0.0, 0.2)));
+        let _ = engine.end_stroke(&mut mesh);
+        assert!((height_at(&mesh, 0.2, 0.0) - height_at(&mesh, -0.2, 0.0)).abs() < 0.01);
+        for position in mesh.positions.iter().filter(|p| p.x.abs() < 1.0e-4) {
+            assert!(position.x.abs() < 1.0e-3);
+        }
     }
 
     #[test]
-    fn a_brush_that_reaches_no_vertex_still_explains_itself() {
-        let mut mesh = grid();
-        let mut settings = test_settings();
-        settings.radius = 0.05;
-        let center = Vec3::new(0.6, 0.3, 0.0);
-        let seed = mesh.nearest_triangle(center).unwrap();
-        let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-        assert!(!engine.apply_sample(
+    fn symmetry_mirrors_a_stroke_without_doubling_it_in_the_middle() {
+        let mut mesh = flat(40);
+        let settings = BrushSettings {
+            symmetry: Some(SymmetryAxis::X),
+            ..settings(SculptTool::Draw, 0.5)
+        };
+        let line = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)];
+        let _ = stroke(&mut mesh, SculptTool::Draw, &settings, line);
+        for x in [0.0, 0.4, 0.8, 1.2] {
+            let (right, left) = (height_at(&mesh, x, 0.0), height_at(&mesh, -x, 0.0));
+            assert!((right - left).abs() < 0.01, "{x}: {right} {left}");
+            assert!(right < 0.5 * 0.23);
+        }
+    }
+
+    #[test]
+    fn masks_protect_and_can_be_erased() {
+        let mut mesh = flat(40);
+        let mut mask = settings(SculptTool::Mask, 0.8);
+        let faces = mesh.triangles.len();
+        let _ = stroke(&mut mesh, SculptTool::Mask, &mask, LINE);
+        assert_eq!(
+            mesh.triangles.len(),
+            faces,
+            "painting a mask adds no triangles"
+        );
+        let _ = stroke(
             &mut mesh,
             SculptTool::Draw,
-            &settings,
-            sample(center, seed),
-            DabKind::Spatial,
-        ));
-        assert!(engine.end_stroke(&mesh).warning.is_some());
-
-        engine.begin_stroke(&mesh);
-        assert!(!engine.anchor_grab(&mesh, &settings, sample(center, seed)));
-        assert!(engine.end_stroke(&mesh).warning.is_some());
+            &settings(SculptTool::Draw, 0.25),
+            LINE,
+        );
+        assert!(mesh.positions.iter().all(|position| position.z == 0.0));
+        assert_eq!(
+            mesh.triangles.len(),
+            faces,
+            "a stroke without effect adds no triangles"
+        );
+        mask.invert = true;
+        let _ = stroke(&mut mesh, SculptTool::Mask, &mask, LINE);
+        assert!(mesh.mask.iter().all(|&mask| mask < 1.0e-6));
     }
 
     #[test]
-    fn a_blocked_grab_warns_and_recovers() {
-        let mut mesh = grid();
-        let mut settings = test_settings();
-        settings.radius = 0.9;
+    fn the_back_of_a_thin_wall_stays_in_place() {
+        let mut mesh = cube(12);
+        for position in &mut mesh.positions {
+            position.z *= 0.05;
+        }
+        mesh.rebuild();
+        for tool in [SculptTool::Draw, SculptTool::Clay, SculptTool::Inflate] {
+            let mut mesh = mesh.clone();
+            let line = [Vec3::new(0.6, 0.0, 0.0), Vec3::new(0.99, 0.0, 0.0)];
+            let _ = stroke(&mut mesh, tool, &settings(tool, 0.4), line);
+            // The sharp rim belongs to the back as well and may move a little.
+            for position in mesh.positions.iter().filter(|p| p.z < -0.048) {
+                let inside = position.x.abs() < 0.99 && position.y.abs() < 0.99;
+                let allowed = if inside { 1.0e-6 } else { 0.004 };
+                assert!((position.z + 0.05).abs() < allowed, "{tool} {position}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_folding_triangle_only_holds_back_itself() {
+        let build = |spike: bool| {
+            let mut mesh = flat(40);
+            if spike {
+                // A needle whose tip leans over, so that raising its surroundings would fold it.
+                let tip = mesh.positions.len() as u32;
+                mesh.positions.push(Vec3::new(0.0502, 0.0301, -1.0e-5));
+                let face = mesh.nearest_triangle(Vec3::new(0.05, 0.03, 0.0)).unwrap();
+                let [a, b, c] = mesh.triangles[face as usize];
+                mesh.triangles[face as usize] = [a, b, tip];
+                mesh.triangles.extend([[b, c, tip], [c, a, tip]]);
+                mesh.rebuild();
+            }
+            mesh
+        };
+        let settings = BrushSettings {
+            add_detail: false,
+            ..settings(SculptTool::Pinch, 0.5)
+        };
+        let [plain, spiked] = [false, true].map(|spike| {
+            let mut mesh = build(spike);
+            let _ = stroke(&mut mesh, SculptTool::Pinch, &settings, LINE);
+            mesh.positions
+        });
+        let far = plain
+            .iter()
+            .zip(&spiked)
+            .filter(|(plain, _)| plain.distance(Vec3::new(0.05, 0.03, 0.0)) > 0.25);
+        for (plain, spiked) in far {
+            assert!(plain.distance(*spiked) < 0.01);
+        }
+    }
+
+    #[test]
+    fn coarse_meshes_warn_only_without_added_detail() {
+        for (add_detail, tool, warns) in [
+            (true, SculptTool::Draw, false),
+            (false, SculptTool::Draw, true),
+            (true, SculptTool::Mask, true),
+        ] {
+            let mut mesh = flat(2);
+            let settings = BrushSettings {
+                add_detail,
+                ..settings(tool, 0.1)
+            };
+            let outcome = stroke(&mut mesh, tool, &settings, LINE);
+            assert_eq!(outcome.warning.is_some(), warns, "{add_detail} {tool}");
+        }
+    }
+
+    /// Small numbers that look random but are the same in every run.
+    struct Noise(u32);
+
+    impl Noise {
+        fn next(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 as f32 / u32::MAX as f32
+        }
+
+        fn direction(&mut self) -> Vec3 {
+            let vector = Vec3::from_array(std::array::from_fn(|_| self.next() - 0.5));
+            vector.try_normalize().unwrap_or(Vec3::Z)
+        }
+    }
+
+    fn random_stroke(engine: &mut SculptEngine, mesh: &mut Mesh, noise: &mut Noise) -> LocalEdit {
+        let tool = SculptTool::ALL[(noise.next() * 9.99) as usize];
+        let settings = BrushSettings {
+            invert: noise.next() < 0.3,
+            strength: noise.next(),
+            hardness: noise.next(),
+            accumulation: if noise.next() < 0.5 {
+                Accumulation::Capped
+            } else {
+                Accumulation::Accumulate
+            },
+            symmetry: (noise.next() < 0.3).then_some(SymmetryAxis::X),
+            ..settings(tool, 0.2 + noise.next() * 0.6)
+        };
+        engine.begin_stroke(mesh);
+        let view = noise.direction();
+        let mut target = noise.direction() * 0.7;
+        for step in 0..10 {
+            let faces = mesh.triangles.len();
+            let sample = mesh
+                .raycast(target - view * 20.0, view)
+                .map(|hit| BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING));
+            if tool == SculptTool::Grab {
+                match sample {
+                    Some(sample) if step == 0 => {
+                        engine.anchor_grab(mesh, &settings, sample);
+                    }
+                    _ => {
+                        engine.apply_grab_delta(mesh, noise.direction() * 0.15);
+                    }
+                }
+            } else if let Some(sample) = sample {
+                engine.apply_sample(mesh, tool, &settings, sample, DabKind::Spatial);
+            }
+            assert!(mesh.triangles.len() <= faces + MAX_ADDED_FACES + 2);
+            target += noise.direction() * 0.1;
+        }
+        engine.end_stroke(mesh).edit
+    }
+
+    type Editable = (Vec<Vec3>, Vec<[u32; 3]>, Vec<f32>);
+
+    fn editable(mesh: &Mesh) -> Editable {
+        (
+            mesh.positions.clone(),
+            mesh.triangles.clone(),
+            mesh.mask.clone(),
+        )
+    }
+
+    fn step(history: &mut History, mesh: &mut Mesh, undo: bool) {
+        let action = if undo {
+            history.undo(mesh)
+        } else {
+            history.redo(mesh)
+        };
+        match action {
+            HistoryAction::Local { .. } => {}
+            HistoryAction::MeshReplacement(pending) => {
+                let inverse = Arc::new(MeshSnapshot::capture(mesh));
+                *mesh = pending.target().restore_mesh().unwrap();
+                assert!(history.complete_mesh_replacement(pending, inverse).unwrap());
+            }
+            HistoryAction::Empty => panic!("the history ended too early"),
+        }
+    }
+
+    /// Strokes with every tool in random places, a remesh in the middle, then all of it undone and
+    /// repeated. Everything has to come back exactly.
+    fn random_history(mut mesh: Mesh, seed: u32) {
+        let closed = mesh.topology.boundary_edge_count() == 0
+            && mesh.topology.non_manifold_edge_count() == 0;
+        let mut noise = Noise(seed);
         let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-        assert!(engine.anchor_grab(&mesh, &settings, sample(Vec3::ZERO, 0)));
-        assert!(!engine.apply_grab_delta(&mut mesh, Vec3::X * 100.0, 1.0));
-        assert!(engine.blocked_warning().is_some());
-        assert!(engine.apply_grab_delta(&mut mesh, Vec3::X * -99.9, 1.0));
-        assert!(engine.blocked_warning().is_none());
-        assert!(engine.end_stroke(&mesh).warning.is_some());
+        let mut history = History::default();
+        let mut states = vec![editable(&mesh)];
+        for round in 0..24 {
+            if round == 12 && closed {
+                let source = Arc::new(MeshSnapshot::capture(&mesh));
+                mesh = voxel_remesh(&mesh, VoxelRemeshSettings { resolution: 32 })
+                    .unwrap()
+                    .mesh;
+                assert!(history.record(HistoryEntry::MeshReplacement(source)));
+                engine.reset_for_mesh(&mesh);
+            } else {
+                let edit = random_stroke(&mut engine, &mut mesh, &mut noise);
+                if edit.is_empty() {
+                    continue;
+                }
+                assert!(history.record(HistoryEntry::Local(edit)));
+            }
+            mesh.validate().unwrap();
+            crate::mesh::tests::assert_consistent(&mesh);
+            states.push(editable(&mesh));
+        }
+        assert!(states.len() > 12);
+        if closed {
+            assert_eq!(mesh.topology.boundary_edge_count(), 0);
+        }
+        for expected in states.iter().rev().skip(1) {
+            step(&mut history, &mut mesh, true);
+            assert!(editable(&mesh) == *expected, "undo");
+        }
+        crate::mesh::tests::assert_consistent(&mesh);
+        for expected in states.iter().skip(1) {
+            step(&mut history, &mut mesh, false);
+            assert!(editable(&mesh) == *expected, "redo");
+        }
+        crate::mesh::tests::assert_consistent(&mesh);
+    }
+
+    #[test]
+    fn random_strokes_on_a_cube_can_be_undone_and_repeated() {
+        random_history(cube(1), 7);
+    }
+
+    #[test]
+    fn random_strokes_on_a_ball_can_be_undone_and_repeated() {
+        random_history(ball(8, 1.0), 11);
+    }
+
+    #[test]
+    fn random_strokes_on_an_open_mesh_can_be_undone_and_repeated() {
+        random_history(grid(6, 2.0, |x, y| x * y * 0.3), 13);
+    }
+
+    #[test]
+    fn random_strokes_on_a_non_manifold_mesh_can_be_undone_and_repeated() {
+        let mesh = Mesh::new(
+            vec![Vec3::NEG_X, Vec3::X, Vec3::Y, Vec3::NEG_Y, Vec3::Z],
+            vec![[0, 1, 2], [1, 0, 3], [0, 1, 4]],
+        )
+        .unwrap();
+        random_history(mesh, 17);
     }
 
     #[test]
     #[ignore = "release-mode performance envelope"]
-    fn million_face_fixed_sculpt_sample() {
-        const CELLS: usize = 708;
-        let row = CELLS + 1;
-        let mut positions = Vec::with_capacity(row * row);
-        for y in 0..=CELLS {
-            for x in 0..=CELLS {
-                positions.push(Vec3::new(x as f32, y as f32, 0.0));
-            }
-        }
-        let mut triangles = Vec::with_capacity(CELLS * CELLS * 2);
-        for y in 0..CELLS {
-            for x in 0..CELLS {
-                let a = (y * row + x) as u32;
-                let b = a + 1;
-                let c = a + row as u32;
-                let d = c + 1;
-                triangles.push([a, b, d]);
-                triangles.push([a, d, c]);
-            }
-        }
-        let mut mesh = Mesh::new(positions, triangles).unwrap();
-        let center = Vec3::new(CELLS as f32 * 0.5, CELLS as f32 * 0.5, 0.0);
-        let seed = mesh.nearest_triangle(center).unwrap();
-        let settings = BrushSettings {
-            radius: 10.0,
-            strength: 0.1,
-            falloff: 0.15,
-            invert: false,
-            symmetry: None,
-            accumulation: Accumulation::Capped,
-        };
+    fn million_face_dabs() {
+        let mut mesh = grid(708, 708.0, |x, y| (x * 0.1).sin() * (y * 0.1).cos());
         let mut engine = SculptEngine::default();
-        engine.begin_stroke(&mesh);
-
-        let fixed_started = Instant::now();
-        assert!(engine.apply_sample(
-            &mut mesh,
-            SculptTool::Draw,
-            &settings,
-            sample(center, seed),
-            DabKind::Spatial,
-        ));
-        let fixed_elapsed = fixed_started.elapsed();
-        let _ = engine.take_updated_vertices();
-        let _ = engine.end_stroke(&mesh);
-
-        assert!(
-            fixed_elapsed < std::time::Duration::from_millis(8),
-            "million-face fixed sample exceeded one frame: {fixed_elapsed:?}"
-        );
-        eprintln!("million-face fixed sculpt sample: {fixed_elapsed:?}");
+        engine.reset_for_document(&mesh);
+        let mut time = |name: &str, tool: SculptTool, radius: f32| {
+            let settings = settings(tool, radius);
+            engine.begin_stroke(&mesh);
+            let mut times = Vec::new();
+            let mut updated = 0;
+            for step in 0..24 {
+                let point = Vec3::new(step as f32 * radius * DAB_SPACING, 0.0, 100.0);
+                let started = Instant::now();
+                let hit = mesh.raycast(point, Vec3::NEG_Z).unwrap();
+                let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
+                engine.apply_sample(&mut mesh, tool, &settings, sample, DabKind::Spatial);
+                times.push(started.elapsed());
+                updated = updated.max(engine.take_updated_vertices().len());
+            }
+            let outcome = engine.end_stroke(&mut mesh);
+            let mut history = History::default();
+            history.record(HistoryEntry::Local(outcome.edit));
+            let started = Instant::now();
+            let _ = history.undo(&mut mesh);
+            let undo = started.elapsed();
+            let first = times[0];
+            times.sort_unstable();
+            eprintln!(
+                "{name} {tool}: {updated} vertices, first {first:?}, median {:?}, slowest {:?}, undo {undo:?}",
+                times[times.len() / 2],
+                times[times.len() - 1],
+            );
+        };
+        for tool in SculptTool::ALL {
+            if tool != SculptTool::Grab {
+                time("medium", tool, 40.0);
+                time("large", tool, 126.0);
+                time("splitting", tool, 6.0);
+            }
+        }
     }
 }
