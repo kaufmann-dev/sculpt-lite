@@ -183,7 +183,7 @@ pub(crate) fn voxel_remesh(
         return Err(VoxelRemeshError::InvalidOutputLayout);
     }
 
-    let positions = extracted
+    let mut positions = extracted
         .vert_properties
         .chunks_exact(extracted.num_prop as usize)
         .enumerate()
@@ -202,6 +202,7 @@ pub(crate) fn voxel_remesh(
         .map(|triangle| [triangle[0], triangle[1], triangle[2]])
         .collect::<Vec<_>>();
 
+    open_collapsed_triangles(&mut positions, &triangles);
     validate_output(&positions, &triangles)?;
     let masks = reproject_masks(source, &positions)?;
     let output_faces = triangles.len();
@@ -498,6 +499,35 @@ fn validate_output(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(), Vox
     Ok(())
 }
 
+/// Where parts of the source touch each other, several vertices can end up in the same place. This
+/// moves the vertices of triangles without an area toward their neighbors until they have one.
+fn open_collapsed_triangles(positions: &mut [Vec3], triangles: &[[u32; 3]]) {
+    for _ in 0..16 {
+        // The sum and number of the neighbors of every vertex that has to move.
+        let mut neighbors = triangles
+            .iter()
+            .filter(|&&triangle| triangle_area_squared(positions, triangle) <= 0.0)
+            .flatten()
+            .map(|&vertex| (vertex, (Vec3::ZERO, 0.0)))
+            .collect::<HashMap<_, _>>();
+        if neighbors.is_empty() {
+            return;
+        }
+        for triangle in triangles {
+            for corner in 0..3 {
+                if let Some((sum, count)) = neighbors.get_mut(&triangle[corner]) {
+                    *sum += positions[triangle[(corner + 1) % 3] as usize];
+                    *count += 1.0;
+                }
+            }
+        }
+        for (vertex, (sum, count)) in neighbors {
+            let position = &mut positions[vertex as usize];
+            *position = position.lerp(sum / count, 0.25);
+        }
+    }
+}
+
 fn triangle_area_squared(positions: &[Vec3], triangle: [u32; 3]) -> f64 {
     let [a, b, c] = triangle.map(|vertex| positions[vertex as usize]);
     let ab = [
@@ -648,6 +678,30 @@ mod tests {
         settings: VoxelRemeshSettings,
     ) -> Result<f32, VoxelRemeshError> {
         extraction_grid(mesh, settings).map(|grid| grid.voxel_size as f32)
+    }
+
+    #[test]
+    fn collapsed_triangles_get_an_area_again() {
+        let mut positions = vec![
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            // Splits the edge from the first to the second vertex, but lies on the first one.
+            Vec3::ZERO,
+        ];
+        let triangles = [
+            [0, 2, 4],
+            [4, 2, 1],
+            [0, 4, 3],
+            [4, 1, 3],
+            [0, 3, 2],
+            [1, 2, 3],
+        ];
+        assert!(validate_output(&positions, &triangles).is_err());
+        open_collapsed_triangles(&mut positions, &triangles);
+        validate_output(&positions, &triangles).unwrap();
+        assert_eq!(positions[1], Vec3::X);
     }
 
     #[test]
