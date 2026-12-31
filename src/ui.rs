@@ -11,12 +11,13 @@ use crate::theme;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     FolderOpen,
-    Import,
     Export,
     Undo,
     Redo,
     Frame,
     Wireframe,
+    Edit,
+    Check,
     Close,
     AlertCircle,
 }
@@ -39,17 +40,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     p(0.88, 0.80),
                     p(0.12, 0.80),
                 ],
-                stroke,
-            ));
-        }
-        Icon::Import => {
-            painter.line_segment([p(0.50, 0.12), p(0.50, 0.60)], stroke);
-            painter.add(Shape::line(
-                vec![p(0.30, 0.42), p(0.50, 0.62), p(0.70, 0.42)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.14, 0.62), p(0.14, 0.86), p(0.86, 0.86), p(0.86, 0.62)],
                 stroke,
             ));
         }
@@ -105,6 +95,25 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.add(Shape::closed_line(
                 vec![p(0.30, 0.48), p(0.70, 0.48), p(0.50, 0.84)],
                 Stroke::new((s * 0.07).clamp(1.0, 1.5), color),
+            ));
+        }
+        Icon::Edit => {
+            painter.add(Shape::closed_line(
+                vec![
+                    p(0.14, 0.86),
+                    p(0.20, 0.62),
+                    p(0.68, 0.14),
+                    p(0.86, 0.32),
+                    p(0.38, 0.80),
+                ],
+                stroke,
+            ));
+            painter.line_segment([p(0.56, 0.26), p(0.74, 0.44)], stroke);
+        }
+        Icon::Check => {
+            painter.add(Shape::line(
+                vec![p(0.16, 0.54), p(0.40, 0.76), p(0.84, 0.26)],
+                stroke,
             ));
         }
         Icon::Close => {

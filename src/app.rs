@@ -224,6 +224,7 @@ enum ShortcutDirection {
 enum ShortcutAction {
     Open,
     Export,
+    ToggleEditing,
     Undo,
     Redo,
     Frame,
@@ -253,7 +254,7 @@ const fn shortcut(modifiers: Modifiers, key: Key, action: ShortcutAction) -> Sho
     }
 }
 
-const SHORTCUT_BINDINGS: [ShortcutBinding; 32] = [
+const SHORTCUT_BINDINGS: [ShortcutBinding; 33] = [
     // Put shortcuts with required Shift modifiers before their less-specific
     // variants because egui permits extra Shift for logical key matching.
     shortcut(
@@ -275,6 +276,7 @@ const SHORTCUT_BINDINGS: [ShortcutBinding; 32] = [
         ShortcutAction::ClearMask,
     ),
     shortcut(Modifiers::COMMAND, Key::I, ShortcutAction::InvertMask),
+    shortcut(Modifiers::NONE, Key::E, ShortcutAction::ToggleEditing),
     shortcut(Modifiers::NONE, Key::F, ShortcutAction::Frame),
     shortcut(Modifiers::NONE, Key::V, ShortcutAction::ToggleCameraMode),
     shortcut(Modifiers::NONE, Key::W, ShortcutAction::ToggleWireframe),
@@ -389,32 +391,35 @@ const SHORTCUT_BINDINGS: [ShortcutBinding; 32] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ShortcutAvailability {
     actions_ready: bool,
+    /// Whether there is something to look at.
+    view_ready: bool,
     mesh_ready: bool,
+    editing: bool,
+    can_export: bool,
     can_undo: bool,
     can_redo: bool,
     tool: SculptTool,
 }
 
 fn shortcut_is_enabled(action: ShortcutAction, availability: ShortcutAvailability) -> bool {
+    let editable = availability.mesh_ready && availability.editing;
     match action {
         ShortcutAction::ToggleWireframe => true,
         ShortcutAction::Open => availability.actions_ready,
-        ShortcutAction::Undo => availability.mesh_ready && availability.can_undo,
-        ShortcutAction::Redo => availability.mesh_ready && availability.can_redo,
-        ShortcutAction::Export
-        | ShortcutAction::Frame
-        | ShortcutAction::ToggleCameraMode
-        | ShortcutAction::SelectTool(_)
+        ShortcutAction::Frame | ShortcutAction::ToggleCameraMode => availability.view_ready,
+        ShortcutAction::ToggleEditing => availability.mesh_ready,
+        ShortcutAction::Export => availability.mesh_ready && availability.can_export,
+        ShortcutAction::Undo => editable && availability.can_undo,
+        ShortcutAction::Redo => editable && availability.can_redo,
+        ShortcutAction::SelectTool(_)
         | ShortcutAction::AdjustRadius(_)
         | ShortcutAction::AdjustStrength(_)
         | ShortcutAction::AdjustHardness(_)
         | ShortcutAction::ToggleBrushInvert
         | ShortcutAction::SetSymmetry(_)
         | ShortcutAction::ClearMask
-        | ShortcutAction::InvertMask => availability.mesh_ready,
-        ShortcutAction::CycleStrokeApplication => {
-            availability.mesh_ready && availability.tool != SculptTool::Grab
-        }
+        | ShortcutAction::InvertMask => editable,
+        ShortcutAction::CycleStrokeApplication => editable && availability.tool != SculptTool::Grab,
     }
 }
 
@@ -461,13 +466,47 @@ fn shortcut_tooltip(context: &egui::Context, actions: &[ShortcutAction]) -> Stri
     format!("Shortcut: {}", shortcut_hint(context, actions))
 }
 
+/// Whether the window only shows the mesh or also offers the tools to change it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum WorkMode {
+    #[default]
+    View,
+    Edit,
+}
+
 struct MeshDocument {
+    /// Missing while the file is still loading and while a background job works on the mesh.
     mesh: Option<Mesh>,
+    face_count: usize,
     bounds: Option<MeshBounds>,
     remesh_disabled_reason: Option<String>,
     source_path: PathBuf,
     /// Whether the geometry has changes that no exported file contains.
     dirty: bool,
+}
+
+impl MeshDocument {
+    /// The number of faces and the size, for the status bar.
+    fn summary(&self) -> String {
+        let face_count = self
+            .mesh
+            .as_ref()
+            .map_or(self.face_count, |mesh| mesh.triangles.len());
+        let faces = format!("{} faces", grouped(face_count));
+        let Some((minimum, maximum)) = self.bounds.map(MeshBounds::min_max) else {
+            return faces;
+        };
+        let size = maximum - minimum;
+        let decimals = match size.max_element() {
+            size if size < 1.0 => 4,
+            size if size < 10.0 => 2,
+            _ => 1,
+        };
+        format!(
+            "{faces} · {:.decimals$} × {:.decimals$} × {:.decimals$}",
+            size.x, size.y, size.z
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -481,7 +520,11 @@ struct MeshBounds {
 
 impl MeshBounds {
     fn from_mesh(mesh: &Mesh) -> Option<Self> {
-        let (&first, positions) = mesh.positions.split_first()?;
+        Self::from_positions(&mesh.positions)
+    }
+
+    fn from_positions(positions: &[Vec3]) -> Option<Self> {
+        let (&first, positions) = positions.split_first()?;
         if !first.is_finite() {
             return None;
         }
@@ -561,13 +604,21 @@ enum NavigationAction {
     Roll,
 }
 
-fn navigation_action(button: PointerButton, modifiers: Modifiers) -> Option<NavigationAction> {
+fn navigation_action(
+    button: PointerButton,
+    modifiers: Modifiers,
+    mode: WorkMode,
+) -> Option<NavigationAction> {
     match button {
         PointerButton::Secondary => Some(NavigationAction::Pan),
-        PointerButton::Middle if modifiers.ctrl || modifiers.command => {
-            Some(NavigationAction::Roll)
+        PointerButton::Primary if mode == WorkMode::Edit => None,
+        PointerButton::Primary | PointerButton::Middle => {
+            Some(if modifiers.ctrl || modifiers.command {
+                NavigationAction::Roll
+            } else {
+                NavigationAction::Orbit
+            })
         }
-        PointerButton::Middle => Some(NavigationAction::Orbit),
         _ => None,
     }
 }
@@ -674,32 +725,36 @@ fn fly_movement_mode_label(mode: FlyMovementMode) -> &'static str {
     }
 }
 
+/// How to use the brush and how to move the view.
 fn quick_controls_copy(
+    work_mode: WorkMode,
     mode: CameraMode,
     rotation_mode: RotationMode,
     fly_movement_mode: FlyMovementMode,
-) -> (&'static str, &'static str) {
-    match mode {
-        CameraMode::Orbit => (
-            "LMB drag · Shift smooth · Ctrl invert",
-            match rotation_mode {
-                RotationMode::Upright => "RMB drag pan · MMB drag orbit · Wheel zoom",
-                RotationMode::Free => {
-                    "RMB drag pan · MMB drag orbit · Ctrl+MMB drag roll · Wheel zoom"
-                }
-            },
-        ),
-        CameraMode::Fly => match fly_movement_mode {
-            FlyMovementMode::Level => (
-                "LMB drag · Shift smooth · Ctrl invert",
-                "Hold RMB · Mouse look · WASD horizontal · Shift/Space down/up · Ctrl boost · Wheel speed · Esc release",
-            ),
-            FlyMovementMode::Free => (
-                "LMB drag · Shift smooth · Ctrl invert",
-                "Hold RMB · Mouse look · W/S follow look · A/D strafe · Shift/Space down/up · Ctrl boost · Wheel speed · Esc release",
-            ),
+) -> (Option<&'static str>, &'static str) {
+    let sculpt = match work_mode {
+        WorkMode::View => None,
+        WorkMode::Edit => Some("LMB drag · Shift smooth · Ctrl invert"),
+    };
+    let view = match (mode, work_mode) {
+        (CameraMode::Orbit, WorkMode::View) => match rotation_mode {
+            RotationMode::Upright => "LMB drag orbit · RMB drag pan · Wheel zoom",
+            RotationMode::Free => "LMB drag orbit · Ctrl+LMB drag roll · RMB drag pan · Wheel zoom",
         },
-    }
+        (CameraMode::Orbit, WorkMode::Edit) => match rotation_mode {
+            RotationMode::Upright => "RMB drag pan · MMB drag orbit · Wheel zoom",
+            RotationMode::Free => "RMB drag pan · MMB drag orbit · Ctrl+MMB drag roll · Wheel zoom",
+        },
+        (CameraMode::Fly, _) => match fly_movement_mode {
+            FlyMovementMode::Level => {
+                "Hold RMB · Mouse look · WASD horizontal · Shift/Space down/up · Ctrl boost · Wheel speed · Esc release"
+            }
+            FlyMovementMode::Free => {
+                "Hold RMB · Mouse look · W/S follow look · A/D strafe · Shift/Space down/up · Ctrl boost · Wheel speed · Esc release"
+            }
+        },
+    };
+    (sculpt, view)
 }
 
 fn sculpting_allowed(fly_captured: bool) -> bool {
@@ -847,7 +902,18 @@ fn catch_panic<T>(job: impl FnOnce() -> Result<T, String>) -> Result<T, String> 
     catch_unwind(AssertUnwindSafe(job)).unwrap_or_else(|payload| Err(panic_message(payload)))
 }
 
+struct Preview {
+    bounds: Option<MeshBounds>,
+    face_count: usize,
+    upload: Option<PreparedMeshUpload>,
+}
+
 enum WorkerResult {
+    /// What an STL looks like. The rest of the import follows in another result.
+    Preview {
+        path: PathBuf,
+        preview: Box<Preview>,
+    },
     Import {
         path: PathBuf,
         result: Result<Box<(PreparedMesh, CleanupReport)>, String>,
@@ -887,8 +953,20 @@ impl BackgroundWorker {
                     let result = match job {
                         WorkerJob::Import(path) => {
                             let result = catch_panic(|| {
-                                let (mesh, report) =
-                                    load_stl(&path).map_err(|error| error.to_string())?;
+                                let (mesh, report) = load_stl(&path, |positions, triangles| {
+                                    let preview = Box::new(Preview {
+                                        bounds: MeshBounds::from_positions(positions),
+                                        face_count: triangles.len(),
+                                        upload: preparer.map(|preparer| {
+                                            preparer.prepare_preview(positions, triangles)
+                                        }),
+                                    });
+                                    let path = path.clone();
+                                    let _ =
+                                        result_sender.send(WorkerResult::Preview { path, preview });
+                                    context.request_repaint();
+                                })
+                                .map_err(|error| error.to_string())?;
                                 Ok(Box::new((PreparedMesh::new(mesh, preparer), report)))
                             });
                             WorkerResult::Import { path, result }
@@ -950,6 +1028,8 @@ enum BackgroundTask {
     Import {
         path: PathBuf,
         started: Instant,
+        /// Whether the mesh is already visible.
+        previewed: bool,
     },
     Export {
         path: PathBuf,
@@ -972,12 +1052,12 @@ impl BackgroundTask {
 
     fn progress_text(&self) -> String {
         let (label, started) = match self {
-            Self::Import { path, started } => {
+            Self::Import { path, started, .. } => {
                 let name = path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("STL mesh");
-                (format!("Importing {name}"), started)
+                (format!("Opening {name}"), started)
             }
             Self::Export { path, started, .. } => {
                 let name = path
@@ -1008,6 +1088,7 @@ pub struct SculptLiteApp {
     document: Option<MeshDocument>,
     history: History,
     sculpt: SculptEngine,
+    work_mode: WorkMode,
     tool: SculptTool,
     tool_settings: AllToolSettings,
     brush_invert: bool,
@@ -1066,6 +1147,7 @@ impl SculptLiteApp {
             document: None,
             history: History::default(),
             sculpt: SculptEngine::default(),
+            work_mode: WorkMode::default(),
             tool: SculptTool::default(),
             tool_settings: AllToolSettings::default(),
             brush_invert: false,
@@ -1087,7 +1169,7 @@ impl SculptLiteApp {
             worker_error,
             allow_close: false,
             window_title: "SculptLite".to_owned(),
-            status: "Import an STL to begin".to_owned(),
+            status: "Open an STL to begin".to_owned(),
             error: None,
         };
         if let Some(path) = initial_path {
@@ -1212,7 +1294,7 @@ impl SculptLiteApp {
             };
             self.worker_error = Some("The mesh worker stopped unexpectedly".to_owned());
             self.error = Some(format!(
-                "Could not begin importing {}\n\nThe mesh worker stopped unexpectedly.",
+                "Could not begin opening {}\n\nThe mesh worker stopped unexpectedly.",
                 path.display()
             ));
             return;
@@ -1220,22 +1302,59 @@ impl SculptLiteApp {
         self.background_task = Some(BackgroundTask::Import {
             path,
             started: Instant::now(),
+            previewed: false,
         });
         self.status = "Reading STL and building mesh topology".to_owned();
         context.request_repaint();
     }
 
-    fn install_import(&mut self, path: PathBuf, prepared: PreparedMesh, report: CleanupReport) {
+    /// Shows an STL that is still being loaded.
+    fn install_preview(&mut self, path: PathBuf, preview: Preview) {
+        let Preview {
+            bounds,
+            face_count,
+            upload,
+        } = preview;
+        self.fit_camera(bounds);
+        self.history.clear();
+        if let (Some(renderer), Some(upload)) = (&self.renderer, upload) {
+            renderer.install_prepared_mesh(upload);
+        }
+        self.work_mode = WorkMode::View;
+        self.document = Some(MeshDocument {
+            mesh: None,
+            face_count,
+            bounds,
+            remesh_disabled_reason: None,
+            source_path: path,
+            dirty: false,
+        });
+    }
+
+    fn fit_camera(&mut self, bounds: Option<MeshBounds>) {
+        let (minimum, maximum) = bounds
+            .map(MeshBounds::min_max)
+            .unwrap_or((Vec3::splat(-1.0), Vec3::ONE));
+        self.camera.fit(minimum, maximum);
+    }
+
+    fn install_import(
+        &mut self,
+        path: PathBuf,
+        previewed: bool,
+        prepared: PreparedMesh,
+        report: CleanupReport,
+    ) {
         let PreparedMesh {
             mesh,
             upload,
             remesh_disabled_reason,
         } = prepared;
         let bounds = MeshBounds::from_mesh(&mesh);
-        let (minimum, maximum) = bounds
-            .map(MeshBounds::min_max)
-            .unwrap_or((Vec3::splat(-1.0), Vec3::ONE));
-        self.camera.fit(minimum, maximum);
+        if !previewed {
+            self.fit_camera(bounds);
+        }
+        self.work_mode = WorkMode::View;
         self.history.clear();
         self.sculpt.reset_for_document(&mesh);
         if let (Some(renderer), Some(upload)) = (&self.renderer, upload) {
@@ -1249,6 +1368,7 @@ impl SculptLiteApp {
             format!("Loaded {}", path.display())
         };
         self.document = Some(MeshDocument {
+            face_count: mesh.triangles.len(),
             mesh: Some(mesh),
             bounds,
             remesh_disabled_reason,
@@ -1273,6 +1393,7 @@ impl SculptLiteApp {
             renderer.install_prepared_mesh(upload);
         }
         if let Some(document) = self.document.as_mut() {
+            document.face_count = mesh.triangles.len();
             document.mesh = Some(mesh);
             document.bounds = bounds;
             document.remesh_disabled_reason = remesh_disabled_reason;
@@ -1299,22 +1420,30 @@ impl SculptLiteApp {
                 return;
             }
         };
+        if let WorkerResult::Preview { path, preview } = result {
+            if let Some(BackgroundTask::Import { previewed, .. }) = &mut self.background_task {
+                *previewed = true;
+            }
+            self.install_preview(path, *preview);
+            return;
+        }
         let Some(task) = self.background_task.take() else {
             return;
         };
 
         match (task, result) {
-            (BackgroundTask::Import { .. }, WorkerResult::Import { path, result }) => {
+            (BackgroundTask::Import { previewed, .. }, WorkerResult::Import { path, result }) => {
                 match result {
                     Ok(imported) => {
                         let (prepared, report) = *imported;
-                        self.install_import(path, prepared, report);
+                        self.install_import(path, previewed, prepared, report);
                     }
                     Err(error) => {
-                        self.status =
-                            "Import failed; the current mesh was left unchanged".to_owned();
-                        self.error =
-                            Some(format!("Could not import {}\n\n{error}", path.display()));
+                        if previewed {
+                            self.document = None;
+                        }
+                        self.status = "The file could not be opened".to_owned();
+                        self.error = Some(format!("Could not open {}\n\n{error}", path.display()));
                     }
                 }
             }
@@ -1484,10 +1613,10 @@ impl SculptLiteApp {
         match (task, result) {
             (FileDialogTask::Import { .. }, Ok(Some(path))) => self.start_import(path, context),
             (FileDialogTask::Import { .. }, Ok(None)) => {
-                self.status = "Import canceled".to_owned();
+                self.status = "Open canceled".to_owned();
             }
             (FileDialogTask::Import { .. }, Err(())) => {
-                self.error = Some("The import file dialog stopped unexpectedly".to_owned());
+                self.error = Some("The file dialog stopped unexpectedly".to_owned());
             }
             (FileDialogTask::Export { after, .. }, Ok(Some(mut path))) => {
                 if path.extension().is_none() {
@@ -1528,14 +1657,14 @@ impl SculptLiteApp {
         self.release_fly(context);
         let dialog = rfd::AsyncFileDialog::new()
             .add_filter("STL mesh", &["stl"])
-            .set_title("Import STL")
+            .set_title("Open STL")
             .pick_file();
         let receiver = match spawn_file_dialog(context.clone(), move || {
             pollster::block_on(dialog).map(|file| file.path().to_path_buf())
         }) {
             Ok(receiver) => receiver,
             Err(error) => {
-                self.error = Some(format!("Could not open the import file dialog\n\n{error}"));
+                self.error = Some(format!("Could not open the file dialog\n\n{error}"));
                 return false;
             }
         };
@@ -1728,22 +1857,17 @@ impl SculptLiteApp {
     fn frame_mesh(&mut self, context: &egui::Context) {
         self.release_fly(context);
         self.camera.set_mode(CameraMode::Orbit);
-        let bounds = self
-            .document
-            .as_ref()
-            .and_then(|document| document.mesh.as_ref())
-            .and_then(MeshBounds::from_mesh);
-        if let Some(document) = self.document.as_mut() {
-            document.bounds = bounds;
-        }
-        if let Some((minimum, maximum)) = bounds.map(MeshBounds::min_max) {
-            self.camera.fit(minimum, maximum);
+        self.refresh_document_bounds();
+        if let Some(document) = &self.document {
+            self.fit_camera(document.bounds);
         }
     }
 
     fn refresh_document_bounds(&mut self) {
-        if let Some(document) = self.document.as_mut() {
-            document.bounds = document.mesh.as_ref().and_then(MeshBounds::from_mesh);
+        if let Some(document) = self.document.as_mut()
+            && let Some(mesh) = &document.mesh
+        {
+            document.bounds = MeshBounds::from_mesh(mesh);
         }
     }
 
@@ -1876,18 +2000,28 @@ impl SculptLiteApp {
         let actions_ready = self.background_task.is_none()
             && self.file_dialog.is_none()
             && !self.sculpt.is_stroking();
-        let mesh_ready = actions_ready
-            && self
-                .document
-                .as_ref()
-                .is_some_and(|document| document.mesh.is_some());
+        let document = self.document.as_ref();
+        let editing = self.work_mode == WorkMode::Edit;
         ShortcutAvailability {
             actions_ready,
-            mesh_ready,
+            view_ready: document.is_some()
+                && self.file_dialog.is_none()
+                && !self.sculpt.is_stroking(),
+            mesh_ready: actions_ready && document.is_some_and(|document| document.mesh.is_some()),
+            editing,
+            can_export: editing || document.is_some_and(|document| document.dirty),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
             tool: self.tool,
         }
+    }
+
+    fn toggle_editing(&mut self, context: &egui::Context) {
+        self.release_fly(context);
+        self.work_mode = match self.work_mode {
+            WorkMode::View => WorkMode::Edit,
+            WorkMode::Edit => WorkMode::View,
+        };
     }
 
     fn apply_shortcut(&mut self, action: ShortcutAction, context: &egui::Context) {
@@ -1900,6 +2034,7 @@ impl SculptLiteApp {
             ShortcutAction::Export => {
                 self.export_as(None, context);
             }
+            ShortcutAction::ToggleEditing => self.toggle_editing(context),
             ShortcutAction::Undo => self.undo(context),
             ShortcutAction::Redo => self.redo(context),
             ShortcutAction::Frame => self.frame_mesh(context),
@@ -1985,19 +2120,21 @@ impl SculptLiteApp {
                     .inner_margin(egui::Margin::symmetric(10, 7)),
             )
             .show(root_ui, |ui| {
-                let actions_ready = self.background_task.is_none()
-                    && self.file_dialog.is_none()
-                    && !self.sculpt.is_stroking();
-                let mesh_ready = actions_ready
-                    && self
-                        .document
-                        .as_ref()
-                        .is_some_and(|document| document.mesh.is_some());
+                let ShortcutAvailability {
+                    actions_ready,
+                    view_ready,
+                    mesh_ready,
+                    editing,
+                    can_export,
+                    can_undo,
+                    can_redo,
+                    ..
+                } = self.shortcut_availability();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui::brand_mark(ui, &self.logo, Vec2::new(24.0, 28.0), 22.0);
-                    if Button::new("Import STL…", Kind::Secondary)
-                        .icon(Icon::Import)
+                    if Button::new("Open STL…", Kind::Secondary)
+                        .icon(Icon::FolderOpen)
                         .enabled(actions_ready)
                         .show(ui)
                         .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Open]))
@@ -2005,42 +2142,45 @@ impl SculptLiteApp {
                     {
                         self.request_action(PendingAction::OpenDialog, context);
                     }
-                    if Button::new("Export as…", Kind::Secondary)
-                        .icon(Icon::Export)
-                        .enabled(mesh_ready)
-                        .show(ui)
-                        .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Export]))
-                        .clicked()
+                    if can_export
+                        && Button::new("Export as…", Kind::Secondary)
+                            .icon(Icon::Export)
+                            .enabled(mesh_ready)
+                            .show(ui)
+                            .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Export]))
+                            .clicked()
                     {
                         self.export_as(None, context);
                     }
                     ui::separator(ui);
-                    if ui::icon_button(
-                        ui,
-                        Icon::Undo,
-                        "Undo",
-                        mesh_ready && self.history.can_undo(),
-                        &shortcut_label(context, "Undo", &[ShortcutAction::Undo]),
-                    )
-                    .clicked()
-                    {
-                        self.undo(context);
+                    if editing {
+                        if ui::icon_button(
+                            ui,
+                            Icon::Undo,
+                            "Undo",
+                            mesh_ready && can_undo,
+                            &shortcut_label(context, "Undo", &[ShortcutAction::Undo]),
+                        )
+                        .clicked()
+                        {
+                            self.undo(context);
+                        }
+                        if ui::icon_button(
+                            ui,
+                            Icon::Redo,
+                            "Redo",
+                            mesh_ready && can_redo,
+                            &shortcut_label(context, "Redo", &[ShortcutAction::Redo]),
+                        )
+                        .clicked()
+                        {
+                            self.redo(context);
+                        }
+                        ui::separator(ui);
                     }
-                    if ui::icon_button(
-                        ui,
-                        Icon::Redo,
-                        "Redo",
-                        mesh_ready && self.history.can_redo(),
-                        &shortcut_label(context, "Redo", &[ShortcutAction::Redo]),
-                    )
-                    .clicked()
-                    {
-                        self.redo(context);
-                    }
-                    ui::separator(ui);
                     if Button::new("Frame", Kind::Secondary)
                         .icon(Icon::Frame)
-                        .enabled(mesh_ready)
+                        .enabled(view_ready)
                         .show(ui)
                         .on_hover_text(shortcut_tooltip(context, &[ShortcutAction::Frame]))
                         .clicked()
@@ -2048,7 +2188,7 @@ impl SculptLiteApp {
                         self.frame_mesh(context);
                     }
                     let camera_mode = ui
-                        .add_enabled_ui(mesh_ready, |ui| {
+                        .add_enabled_ui(view_ready, |ui| {
                             ui.set_max_width(116.0);
                             ui::segmented_toggle(
                                 ui,
@@ -2061,7 +2201,7 @@ impl SculptLiteApp {
                     if let Some(mode) = camera_mode {
                         self.set_camera_mode(mode, context);
                     }
-                    ui.add_enabled_ui(mesh_ready && !self.fly_captured, |ui| {
+                    ui.add_enabled_ui(view_ready && !self.fly_captured, |ui| {
                         ui.set_max_width(150.0);
                         match self.camera.mode() {
                             CameraMode::Orbit => {
@@ -2103,6 +2243,25 @@ impl SculptLiteApp {
                     {
                         self.wireframe = !self.wireframe;
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (label, icon) = if editing {
+                            ("Done", Icon::Check)
+                        } else {
+                            ("Edit", Icon::Edit)
+                        };
+                        if Button::new(label, Kind::Primary)
+                            .icon(icon)
+                            .enabled(mesh_ready)
+                            .show(ui)
+                            .on_hover_text(shortcut_tooltip(
+                                context,
+                                &[ShortcutAction::ToggleEditing],
+                            ))
+                            .clicked()
+                        {
+                            self.toggle_editing(context);
+                        }
+                    });
                 });
             });
     }
@@ -2440,7 +2599,7 @@ ui::field_label(ui, &label);
                                         ui::note(ui, "Mesh operation in progress");
                                     }
                                 } else {
-                                    ui::note(ui, "Import an STL mesh to begin sculpting.");
+                                    ui::note(ui, "Open an STL mesh to begin sculpting.");
                                 }
 
                                 ui::hairline(ui);
@@ -2543,14 +2702,20 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     } else {
                         self.status.clone()
                     };
-                    ui.add(
+                    let text = |text| {
                         egui::Label::new(
-                            RichText::new(status)
-                                .size(11.5)
-                                .color(theme::TEXT_SECONDARY),
+                            RichText::new(text).size(11.5).color(theme::TEXT_SECONDARY),
                         )
-                        .truncate(),
-                    );
+                    };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(document) = &self.document {
+                            ui.add(text(document.summary()).extend());
+                            ui.add_space(theme::SPACING_LG);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(text(status).truncate());
+                        });
+                    });
                 });
             });
     }
@@ -2582,15 +2747,15 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Sculpt, remesh and export · Everything stays on this computer",
+                            "View, sculpt and export · Everything stays on this computer",
                         )
                         .size(12.0)
                         .color(theme::MUTED),
                     );
                     ui.add_space(14.0);
                     let shortcut = shortcut_hint(context, &[ShortcutAction::Open]);
-                    if Button::new("Import STL…", Kind::Primary)
-                        .icon(Icon::Import)
+                    if Button::new("Open STL…", Kind::Primary)
+                        .icon(Icon::FolderOpen)
                         .shortcut(&shortcut)
                         .enabled(self.file_dialog.is_none())
                         .show(ui)
@@ -2630,13 +2795,14 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     CameraMode::Orbit => {
                         let (pointer_delta, modifiers) =
                             context.input(|input| (input.pointer.delta(), input.modifiers));
-                        let navigation = if response.dragged_by(PointerButton::Secondary) {
-                            navigation_action(PointerButton::Secondary, modifiers)
-                        } else if response.dragged_by(PointerButton::Middle) {
-                            navigation_action(PointerButton::Middle, modifiers)
-                        } else {
-                            None
-                        };
+                        let navigation = [
+                            PointerButton::Secondary,
+                            PointerButton::Middle,
+                            PointerButton::Primary,
+                        ]
+                        .into_iter()
+                        .find(|&button| response.dragged_by(button))
+                        .and_then(|button| navigation_action(button, modifiers, self.work_mode));
                         match navigation {
                             Some(NavigationAction::Pan) => {
                                 self.camera.pan(pointer_delta, rect.height());
@@ -2713,7 +2879,8 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     return;
                 };
                 let modifiers = context.input(|input| input.modifiers);
-                let cursor = (!self.fly_captured)
+                let editing = self.work_mode == WorkMode::Edit;
+                let cursor = (editing && !self.fly_captured)
                     .then_some(pointer)
                     .flatten()
                     .filter(|position| rect.contains(*position))
@@ -2731,9 +2898,10 @@ if Button::new("Voxel remesh", Kind::Secondary)
                 }
 
                 let mut quick_controls_rect = Rect::NOTHING;
-                if self.show_quick_controls && has_mesh {
+                if self.show_quick_controls {
                     let mode = self.camera.mode();
                     let (sculpt_controls, view_controls) = quick_controls_copy(
+                        self.work_mode,
                         mode,
                         self.camera.rotation_mode(),
                         self.camera.fly_movement_mode(),
@@ -2743,7 +2911,12 @@ if Button::new("Voxel remesh", Kind::Secondary)
                         CameraMode::Fly => "Fly",
                     };
                     // Both side gaps, and the margin and border of the overlay itself.
-                    let overlay_width = (rect.width() - 24.0 - 22.0).clamp(218.0, 698.0);
+                    let widest = if editing || mode == CameraMode::Fly {
+                        698.0
+                    } else {
+                        360.0
+                    };
+                    let overlay_width = (rect.width() - 24.0 - 22.0).clamp(218.0, widest);
                     let mut dismiss = false;
                     quick_controls_rect =
                         egui::Area::new(egui::Id::unique("quick_controls_overlay"))
@@ -2772,9 +2945,11 @@ if Button::new("Voxel remesh", Kind::Secondary)
                                             },
                                         );
                                     });
-                                    for (label, controls) in
-                                        [("Sculpt", sculpt_controls), (view_label, view_controls)]
-                                    {
+                                    let rows = sculpt_controls
+                                        .map(|controls| ("Sculpt", controls))
+                                        .into_iter()
+                                        .chain([(view_label, view_controls)]);
+                                    for (label, controls) in rows {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label(RichText::new(label).size(11.5));
                                             ui::field_label(ui, controls);
@@ -2789,34 +2964,38 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     }
                 }
 
-                let (badge_color, badge_text) = match self.camera.mode() {
-                    CameraMode::Orbit => (
-                        brush_cursor_color(self.tool, self.brush_invert, modifiers),
-                        active_tool_text(self.tool, self.brush_invert, modifiers),
-                    ),
-                    CameraMode::Fly if self.fly_captured => (
-                        theme::WARNING,
-                        format!(
-                            "Fly · active · {:.3} radii/s · Esc to release",
-                            self.camera.fly_speed()
-                        ),
-                    ),
-                    CameraMode::Fly => (
-                        brush_cursor_color(self.tool, self.brush_invert, modifiers),
-                        format!(
-                            "Fly · hold RMB · {:.3} radii/s · {}",
-                            self.camera.fly_speed(),
-                            active_tool_text(self.tool, self.brush_invert, modifiers)
-                        ),
+                let tool_text =
+                    editing.then(|| active_tool_text(self.tool, self.brush_invert, modifiers));
+                let speed = self.camera.fly_speed();
+                let badge = match self.camera.mode() {
+                    CameraMode::Orbit => tool_text,
+                    CameraMode::Fly if self.fly_captured => Some(format!(
+                        "Fly · active · {speed:.3} radii/s · Esc to release"
+                    )),
+                    CameraMode::Fly => Some(
+                        ["Fly · hold RMB".to_owned(), format!("{speed:.3} radii/s")]
+                            .into_iter()
+                            .chain(tool_text)
+                            .collect::<Vec<_>>()
+                            .join(" · "),
                     ),
                 };
-                ui::overlay_chip(
-                    ui.painter(),
-                    rect.right_top() + Vec2::new(-12.0, 12.0),
-                    badge_text,
-                    badge_color,
-                    quick_controls_rect,
-                );
+                if let Some(badge) = badge {
+                    let color = if self.fly_captured {
+                        theme::WARNING
+                    } else if editing {
+                        brush_cursor_color(self.tool, self.brush_invert, modifiers)
+                    } else {
+                        theme::TEXT_SECONDARY
+                    };
+                    ui::overlay_chip(
+                        ui.painter(),
+                        rect.right_top() + Vec2::new(-12.0, 12.0),
+                        badge,
+                        color,
+                        quick_controls_rect,
+                    );
+                }
 
                 let (primary_press, primary_down, primary_released) = context.input(|input| {
                     let primary_press = input.events.iter().find_map(|event| match event {
@@ -2838,7 +3017,8 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     response.interact_rect.contains(*position)
                         && context.layer_id_at(*position) == Some(response.layer_id)
                 });
-                if sculpting_allowed(self.fly_captured)
+                if editing
+                    && sculpting_allowed(self.fly_captured)
                     && self.background_task.is_none()
                     && self.file_dialog.is_none()
                     && !self.sculpt.is_stroking()
@@ -3210,7 +3390,7 @@ if Button::new("Voxel remesh", Kind::Secondary)
     fn file_dialog_prompt(&self, context: &egui::Context) {
         let (heading, message) = match self.file_dialog.as_ref() {
             Some(FileDialogTask::Import { .. }) => {
-                ("Import STL", "Choose an STL in the file dialog.")
+                ("Open STL", "Choose an STL in the file dialog.")
             }
             Some(FileDialogTask::Export { .. }) => {
                 ("Export STL As", "Choose a destination in the file dialog.")
@@ -3269,7 +3449,7 @@ impl eframe::App for SculptLiteApp {
         if let Some(path) = dropped_stl {
             self.request_action(PendingAction::Import(path), &context);
         } else if dropped_any {
-            self.status = "Only STL files can be imported".to_owned();
+            self.status = "Only STL files can be opened".to_owned();
         }
 
         self.handle_shortcuts(&context);
@@ -3294,7 +3474,9 @@ impl eframe::App for SculptLiteApp {
 
         self.top_bar(root_ui, &context);
         self.status_bar(root_ui);
-        self.tool_panel(root_ui);
+        if self.work_mode == WorkMode::Edit {
+            self.tool_panel(root_ui);
+        }
         self.viewport(root_ui, &context);
         if self.file_dialog.is_some() {
             self.file_dialog_prompt(&context);
@@ -3303,7 +3485,7 @@ impl eframe::App for SculptLiteApp {
         } else {
             self.unsaved_prompt(&context);
         }
-        ui::drop_overlay(&context, "Drop an STL to import");
+        ui::drop_overlay(&context, "Drop an STL to open");
 
         if let Some(sampler) = &self.stroke_sampler {
             if sampler.has_pending_path() {
@@ -3488,62 +3670,59 @@ mod tests {
     }
 
     #[test]
-    fn navigation_uses_right_drag_to_pan_and_middle_drag_to_orbit() {
-        assert_eq!(
-            navigation_action(PointerButton::Secondary, Modifiers::NONE),
-            Some(NavigationAction::Pan)
-        );
-        assert_eq!(
-            navigation_action(PointerButton::Middle, Modifiers::NONE),
-            Some(NavigationAction::Orbit)
-        );
-        assert_eq!(
-            navigation_action(PointerButton::Middle, Modifiers::CTRL),
-            Some(NavigationAction::Roll)
-        );
-        assert_eq!(
-            navigation_action(PointerButton::Primary, Modifiers::NONE),
-            None
-        );
+    fn left_drag_orbits_only_while_viewing() {
+        for mode in [WorkMode::View, WorkMode::Edit] {
+            for (button, modifiers, action) in [
+                (
+                    PointerButton::Secondary,
+                    Modifiers::NONE,
+                    NavigationAction::Pan,
+                ),
+                (
+                    PointerButton::Middle,
+                    Modifiers::NONE,
+                    NavigationAction::Orbit,
+                ),
+                (
+                    PointerButton::Middle,
+                    Modifiers::CTRL,
+                    NavigationAction::Roll,
+                ),
+            ] {
+                assert_eq!(navigation_action(button, modifiers, mode), Some(action));
+            }
+        }
+        let left = |mode| navigation_action(PointerButton::Primary, Modifiers::NONE, mode);
+        assert_eq!(left(WorkMode::View), Some(NavigationAction::Orbit));
+        assert_eq!(left(WorkMode::Edit), None);
     }
 
     #[test]
-    fn quick_controls_copy_matches_the_active_camera_mode() {
-        let (orbit_sculpt, orbit_view) = quick_controls_copy(
+    fn quick_controls_copy_matches_the_active_mode() {
+        let copy = |work_mode, mode, rotation, movement| {
+            quick_controls_copy(work_mode, mode, rotation, movement)
+        };
+        let (level, free) = (FlyMovementMode::Level, FlyMovementMode::Free);
+        let (sculpt, view) = copy(
+            WorkMode::View,
             CameraMode::Orbit,
             RotationMode::Upright,
-            FlyMovementMode::Level,
+            level,
         );
-        assert!(orbit_sculpt.contains("LMB drag"));
-        assert!(orbit_view.contains("RMB drag pan"));
-        assert!(orbit_view.contains("MMB drag orbit"));
-        assert!(!orbit_view.contains("roll"));
-        let (_, free_orbit_view) = quick_controls_copy(
-            CameraMode::Orbit,
-            RotationMode::Free,
-            FlyMovementMode::Level,
-        );
-        assert!(free_orbit_view.contains("Ctrl+MMB drag roll"));
-
-        let (level_sculpt, level_view) = quick_controls_copy(
+        assert_eq!(sculpt, None);
+        assert!(view.contains("LMB drag orbit") && !view.contains("roll"));
+        let (sculpt, view) = copy(WorkMode::Edit, CameraMode::Orbit, RotationMode::Free, level);
+        assert!(sculpt.unwrap().contains("LMB drag"));
+        assert!(view.contains("MMB drag orbit") && view.contains("Ctrl+MMB drag roll"));
+        let (_, view) = copy(
+            WorkMode::Edit,
             CameraMode::Fly,
             RotationMode::Upright,
-            FlyMovementMode::Level,
+            level,
         );
-        assert_eq!(level_sculpt, orbit_sculpt);
-        assert!(level_view.contains("Hold RMB"));
-        assert!(level_view.contains("WASD horizontal"));
-        assert!(level_view.contains("Shift/Space down/up"));
-        assert!(level_view.contains("Ctrl boost"));
-
-        let (free_sculpt, free_view) = quick_controls_copy(
-            CameraMode::Fly,
-            RotationMode::Upright,
-            FlyMovementMode::Free,
-        );
-        assert_eq!(free_sculpt, orbit_sculpt);
-        assert!(free_view.contains("W/S follow look"));
-        assert!(free_view.contains("A/D strafe"));
+        assert!(view.contains("Hold RMB") && view.contains("WASD horizontal"));
+        let (_, view) = copy(WorkMode::View, CameraMode::Fly, RotationMode::Upright, free);
+        assert!(view.contains("W/S follow look") && view.contains("A/D strafe"));
     }
 
     #[test]
@@ -3971,7 +4150,10 @@ mod tests {
     fn shortcut_availability_matches_control_state() {
         let ready = ShortcutAvailability {
             actions_ready: true,
+            view_ready: true,
             mesh_ready: true,
+            editing: true,
+            can_export: true,
             can_undo: true,
             can_redo: false,
             tool: SculptTool::Draw,
@@ -3979,34 +4161,42 @@ mod tests {
         assert!(shortcut_is_enabled(ShortcutAction::Open, ready));
         assert!(shortcut_is_enabled(ShortcutAction::Undo, ready));
         assert!(!shortcut_is_enabled(ShortcutAction::Redo, ready));
-        assert!(shortcut_is_enabled(
-            ShortcutAction::CycleStrokeApplication,
-            ready
-        ));
+        let cycle = ShortcutAction::CycleStrokeApplication;
+        assert!(shortcut_is_enabled(cycle, ready));
+        let grab = ShortcutAvailability {
+            tool: SculptTool::Grab,
+            ..ready
+        };
+        assert!(!shortcut_is_enabled(cycle, grab));
 
-        assert!(!shortcut_is_enabled(
-            ShortcutAction::CycleStrokeApplication,
-            ShortcutAvailability {
-                tool: SculptTool::Grab,
-                ..ready
-            }
-        ));
+        let viewing = ShortcutAvailability {
+            editing: false,
+            can_export: false,
+            ..ready
+        };
+        for action in [
+            ShortcutAction::Undo,
+            ShortcutAction::Export,
+            ShortcutAction::ClearMask,
+            ShortcutAction::SelectTool(SculptTool::Clay),
+            ShortcutAction::SetSymmetry(None),
+        ] {
+            assert!(shortcut_is_enabled(action, ready), "{action:?}");
+            assert!(!shortcut_is_enabled(action, viewing), "{action:?}");
+        }
+        assert!(shortcut_is_enabled(ShortcutAction::ToggleEditing, viewing));
 
-        let unavailable = ShortcutAvailability {
+        let loading = ShortcutAvailability {
             actions_ready: false,
             mesh_ready: false,
-            can_undo: true,
-            can_redo: true,
-            tool: SculptTool::Draw,
+            ..viewing
         };
-        assert!(!shortcut_is_enabled(ShortcutAction::Open, unavailable));
-        assert!(!shortcut_is_enabled(
-            ShortcutAction::SelectTool(SculptTool::Clay),
-            unavailable
-        ));
+        assert!(!shortcut_is_enabled(ShortcutAction::Open, loading));
+        assert!(!shortcut_is_enabled(ShortcutAction::ToggleEditing, loading));
+        assert!(shortcut_is_enabled(ShortcutAction::Frame, loading));
         assert!(shortcut_is_enabled(
             ShortcutAction::ToggleWireframe,
-            unavailable
+            loading
         ));
     }
 

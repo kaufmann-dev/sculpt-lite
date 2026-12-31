@@ -6,10 +6,11 @@ use bytemuck::{Pod, Zeroable};
 use eframe::egui::{Color32, PaintCallback, Pos2, Rect, Stroke, Ui};
 use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt as _;
+use glam::Vec3;
 use thiserror::Error;
 
 use crate::camera::CameraFrame;
-use crate::mesh::{Mesh, TopologyChanges};
+use crate::mesh::{Mesh, TopologyChanges, soup_normals};
 
 pub const REQUIRED_DEPTH_BITS: u8 = 32;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -274,7 +275,33 @@ struct PendingPreparedGpuMesh {
 impl MeshGpuPreparer {
     #[must_use]
     pub(crate) fn prepare_mesh(&self, mesh: &Mesh) -> PreparedMeshUpload {
-        let mesh = MeshUpload::from_mesh(mesh);
+        self.prepare(MeshUpload::from_mesh(mesh))
+    }
+
+    /// Prepares triangles that are not a mesh yet, without edges for the wireframe.
+    #[must_use]
+    pub(crate) fn prepare_preview(
+        &self,
+        positions: &[Vec3],
+        triangles: &[[u32; 3]],
+    ) -> PreparedMeshUpload {
+        let normals = soup_normals(positions, triangles);
+        self.prepare(MeshUpload {
+            vertices: positions
+                .iter()
+                .zip(normals)
+                .map(|(position, normal)| GpuVertex {
+                    position: position.to_array(),
+                    normal: normal.to_array(),
+                    ..GpuVertex::default()
+                })
+                .collect(),
+            triangles: triangles.to_vec(),
+            edges: Vec::new(),
+        })
+    }
+
+    fn prepare(&self, mesh: MeshUpload) -> PreparedMeshUpload {
         let gpu = PreparedGpuMesh {
             vertices: BufferSlot::prepared(&self.device, BufferKind::Vertices, &mesh.vertices),
             triangles: BufferSlot::prepared(&self.device, BufferKind::Triangles, &mesh.triangles),
@@ -815,7 +842,6 @@ impl egui_wgpu::CallbackTrait for ViewportPaintCallback {
 mod tests {
     use super::*;
     use crate::camera::Camera;
-    use glam::Vec3;
     use hashbrown::HashSet;
     use std::time::Instant;
 

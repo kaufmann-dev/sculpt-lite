@@ -5,17 +5,20 @@ use std::{path::Path, time::Duration};
 
 use eframe::{
     App as _,
-    egui::{self, Key, Vec2, vec2},
+    egui::{self, Key, Vec2, pos2, vec2},
 };
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
 
-use super::{FileDialogTask, PendingAction, SculptLiteApp};
+use super::{
+    BackgroundTask, FileDialogTask, MeshBounds, PendingAction, Preview, SculptLiteApp, WorkMode,
+};
 use crate::{
     camera::{CameraMode, FlyMovementMode, RotationMode},
     history::{HistoryEntry, LocalEdit, PositionChange},
+    sculpt::SculptTool,
 };
 
 const TETRAHEDRON: &str = "solid t
@@ -56,6 +59,32 @@ fn load(harness: &mut Harness<'_, SculptLiteApp>) {
     panic!("the mesh did not load: {}", harness.state().status);
 }
 
+fn edit(harness: &mut Harness<'_, SculptLiteApp>) {
+    harness.get_by_label("Edit").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().work_mode, WorkMode::Edit);
+}
+
+/// Positions and triangles, to compare meshes.
+fn geometry(app: &SculptLiteApp) -> (Vec<glam::Vec3>, Vec<[u32; 3]>) {
+    let mesh = app.document.as_ref().unwrap().mesh.as_ref().unwrap();
+    (mesh.positions.clone(), mesh.triangles.clone())
+}
+
+/// Drags with the left button across the middle of the viewport.
+fn drag(harness: &mut Harness<'_, SculptLiteApp>) {
+    let start = pos2(770.0, 420.0);
+    harness.hover_at(start);
+    harness.drag_at(start);
+    harness.run_steps(2);
+    for step in 1..=6 {
+        harness.hover_at(start + vec2(step as f32 * 8.0, 0.0));
+        harness.run_steps(1);
+    }
+    harness.drop_at(start + vec2(48.0, 0.0));
+    harness.run_steps(4);
+}
+
 fn picture(harness: &mut Harness<'_, SculptLiteApp>, name: &str) {
     if let Some(folder) = std::env::var_os("SCULPT_LITE_PICTURES") {
         harness
@@ -67,37 +96,117 @@ fn picture(harness: &mut Harness<'_, SculptLiteApp>, name: &str) {
 }
 
 #[test]
-fn empty_window_offers_import_and_disables_mesh_actions() {
+fn empty_window_offers_open_and_disables_mesh_actions() {
     let mut harness = harness(vec2(1280.0, 800.0));
     picture(&mut harness, "empty");
     harness.get_by_label("Drop an STL mesh here");
-    let imports: Vec<_> = harness.get_all_by_label("Import STL…").collect();
+    let imports: Vec<_> = harness.get_all_by_label("Open STL…").collect();
     assert_eq!(imports.len(), 2, "in the toolbar and on the start card");
     assert!(
         imports
             .iter()
             .all(|node| !node.accesskit_node().is_disabled())
     );
-    for label in [
-        "Export as…",
-        "Undo",
-        "Redo",
-        "Frame",
-        "Orbit",
-        "Fly",
-        "Upright",
-        "Free",
-    ] {
+    for label in ["Edit", "Frame", "Orbit", "Fly", "Upright", "Free"] {
         let node = harness.get_by_label(label);
         assert!(node.accesskit_node().is_disabled(), "{label}");
     }
 }
 
 #[test]
+fn a_file_opens_as_a_viewer_and_is_edited_only_on_request() {
+    let mut harness = harness(vec2(1280.0, 800.0));
+    load(&mut harness);
+    picture(&mut harness, "view");
+    for label in ["Invert brush (I)", "Undo", "Redo", "Export as…", "Done"] {
+        assert!(harness.query_by_label(label).is_none(), "{label}");
+    }
+    harness.get_by_label("4 faces · 1.00 × 1.00 × 1.00");
+
+    // Left-drag turns the view and tool shortcuts do nothing.
+    let original = geometry(harness.state());
+    let eye = |app: &SculptLiteApp| {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        app.camera.frame(area).unwrap().eye()
+    };
+    let before = eye(harness.state());
+    drag(&mut harness);
+    assert_ne!(eye(harness.state()), before);
+    harness.key_press(Key::Num2);
+    harness.run_steps(2);
+    assert_eq!(harness.state().tool, SculptTool::Draw);
+    assert_eq!(geometry(harness.state()), original);
+
+    harness.key_press(Key::E);
+    harness.run_steps(3);
+    picture(&mut harness, "edit");
+    harness.get_by_label("Invert brush (I)");
+    let before = eye(harness.state());
+    drag(&mut harness);
+    assert_eq!(eye(harness.state()), before);
+    let edited = geometry(harness.state());
+    assert_ne!(edited, original);
+
+    harness.get_by_label("Done").click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Invert brush (I)").is_none());
+    assert_eq!(geometry(harness.state()), edited);
+    harness.get_by_label("Export as…");
+
+    // The history is still there.
+    edit(&mut harness);
+    harness.get_by_label("Undo").click();
+    harness.run_steps(3);
+    assert_eq!(geometry(harness.state()), original);
+
+    // Another file starts as a viewer again.
+    harness.state_mut().document.as_mut().unwrap().dirty = false;
+    load(&mut harness);
+    assert_eq!(harness.state().work_mode, WorkMode::View);
+}
+
+#[test]
+fn a_file_can_be_looked_at_while_it_is_still_loading() {
+    let mut harness = harness(vec2(1280.0, 800.0));
+    let task = |previewed| BackgroundTask::Import {
+        path: "large.stl".into(),
+        started: std::time::Instant::now(),
+        previewed,
+    };
+    let bounds = MeshBounds::from_positions(&[glam::Vec3::ZERO, glam::Vec3::splat(20.0)]);
+    let app = harness.state_mut();
+    app.background_task = Some(task(true));
+    let preview = Preview {
+        bounds,
+        face_count: 1_234_567,
+        upload: None,
+    };
+    app.install_preview("large.stl".into(), preview);
+    harness.run_steps(3);
+    picture(&mut harness, "loading");
+    harness.get_by_label("1,234,567 faces · 20.0 × 20.0 × 20.0");
+    assert!(harness.get_by_label("Edit").accesskit_node().is_disabled());
+    assert!(!harness.get_by_label("Frame").accesskit_node().is_disabled());
+}
+
+#[test]
+fn the_top_bar_fits_the_smallest_window() {
+    let mut harness = harness(vec2(900.0, 600.0));
+    load(&mut harness);
+    edit(&mut harness);
+    harness.state_mut().camera.set_mode(CameraMode::Fly);
+    harness.run_steps(3);
+    let done = harness.get_by_label("Done").rect();
+    assert!(done.right() <= 900.0, "{done}");
+    let last = harness.get_by_label("Free flight").rect();
+    assert!(last.right() < done.left(), "{last} {done}");
+}
+
+#[test]
 fn loaded_window_switches_cameras_and_asks_before_discarding() {
     let mut harness = harness(vec2(1280.0, 800.0));
     load(&mut harness);
-    picture(&mut harness, "loaded");
+    edit(&mut harness);
     harness.get_by_label("Free").click();
     harness.run_steps(3);
     assert_eq!(harness.state().camera.rotation_mode(), RotationMode::Free);

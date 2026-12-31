@@ -3,8 +3,9 @@
 [Install](#install) · [Controls](#controls) · [Brushes](#brushes) · [Voxel remeshing](#voxel-remeshing) ·
 [Development](#development)
 
-A native desktop app for Windows, macOS, and Linux for importing, sculpting, voxel-remeshing, and exporting STL meshes.
-Everything runs locally with ten brushes that add detail where they need it, symmetry, masking, undo/redo, and a wireframe overlay.
+A native desktop app for Windows, macOS, and Linux that shows STL files and edits them when you want to. A file opens in a plain
+viewer; the **Edit** button brings up ten sculpting brushes, symmetry, masks, voxel remeshing, and undo/redo. Everything runs
+locally.
 
 ## Install
 
@@ -55,7 +56,7 @@ sculpt-lite /path/to/model.stl
 
 | Mode  | How to move                                                                                                                                                     |
 | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Orbit | Middle-drag to orbit, right-drag to pan, wheel to zoom, `Ctrl/Cmd` + middle-drag to roll in Free rotation                                                       |
+| Orbit | Left-drag (while viewing) or middle-drag to orbit, right-drag to pan, wheel to zoom, `Ctrl/Cmd` + the same drag to roll in Free rotation                        |
 | Fly   | Hold right-drag to capture pointer and look, `W/A/S/D` to move, Space/Shift for up/down, `Ctrl` for 4× boost, wheel for speed, release RMB or Escape to release |
 
 Orbit defaults to **Upright** rotation, which keeps Z up; switch to **Free** beside the Fly button to turn past the poles in any
@@ -66,6 +67,7 @@ Fly defaults to **Level** movement (`W/S` and `A/D` stay horizontal); switch to 
 | Action                     | Keys                                             |
 | -------------------------- | ------------------------------------------------ |
 | Open, export STL           | `Ctrl/Cmd+O`, `Ctrl/Cmd+Shift+S`                 |
+| Edit, back to viewing      | `E`                                              |
 | Undo, redo                 | `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` or `Ctrl/Cmd+Y` |
 | Frame mesh, Orbit/Fly mode | `F`, `V`                                         |
 | Wireframe overlay          | `W`                                              |
@@ -74,6 +76,8 @@ Fly defaults to **Level** movement (`W/S` and `A/D` stay horizontal); switch to 
 | Cycle stroke mode, invert  | `A`, `I`                                         |
 | Symmetry (X, Y, Z, off)    | `X`, `Y`, `Z`, `\`                               |
 | Invert mask, clear mask    | `Ctrl/Cmd+I`, `Ctrl/Cmd+Backspace`               |
+
+The shortcuts for sculpting, masks, and undo only work while editing.
 
 ## Brushes
 

@@ -437,8 +437,8 @@ pub struct Mesh {
 
 #[derive(Default)]
 pub(crate) struct TriangleSoupBuilder {
-    positions: Vec<Vec3>,
-    triangles: Vec<[u32; 3]>,
+    pub(crate) positions: Vec<Vec3>,
+    pub(crate) triangles: Vec<[u32; 3]>,
     vertices: HashMap<[u32; 3], u32>,
     invalid_faces: usize,
     degenerate_faces: usize,
@@ -1543,6 +1543,21 @@ fn replace_item<A: smallvec::Array<Item = u32>>(items: &mut SmallVec<A>, from: u
     if let Some(item) = items.iter_mut().find(|item| **item == from) {
         *item = to;
     }
+}
+
+/// The same normals as those of a [`Mesh`], from triangles alone.
+pub(crate) fn soup_normals(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<Vec3> {
+    let mut normals = vec![Vec3::ZERO; positions.len()];
+    for &triangle in triangles {
+        let corners = triangle.map(|index| positions[index as usize]);
+        for vertex in triangle {
+            normals[vertex as usize] += corner_normal(corners, triangle, vertex);
+        }
+    }
+    for normal in &mut normals {
+        *normal = normal.normalize_or_zero();
+    }
+    normals
 }
 
 /// The unit normal of a face, scaled by its angle at one of its corners.

@@ -43,7 +43,13 @@ const BINARY_TRIANGLE_LEN: usize = 50;
 ///
 /// STL is triangle soup. Equal coordinates are welded, bad faces are discarded, and
 /// manifold-connected faces are consistently oriented by [`TriangleSoupBuilder`].
-pub fn load_stl(path: &Path) -> Result<(Mesh, CleanupReport), StlError> {
+///
+/// `preview` gets the positions and triangles as soon as they are read, long before the mesh can be
+/// edited.
+pub fn load_stl(
+    path: &Path,
+    preview: impl FnOnce(&[Vec3], &[[u32; 3]]),
+) -> Result<(Mesh, CleanupReport), StlError> {
     let read_error = |source| StlError::Read {
         path: path.to_path_buf(),
         source,
@@ -65,6 +71,9 @@ pub fn load_stl(path: &Path) -> Result<(Mesh, CleanupReport), StlError> {
         read_binary(&prefix, reader, &mut mesh_builder)
     }
     .map_err(read_error)?;
+    if !mesh_builder.triangles.is_empty() {
+        preview(&mesh_builder.positions, &mesh_builder.triangles);
+    }
     let (mesh, cleanup) = mesh_builder.finish()?;
     if mesh.triangles.is_empty() {
         return Err(StlError::NoTriangles(path.to_path_buf()));
@@ -285,7 +294,7 @@ mod tests {
         )
         .unwrap();
 
-        let (mesh, report) = load_stl(&path).unwrap();
+        let (mesh, report) = load_stl(&path, |_, _| {}).unwrap();
         assert_eq!(mesh.positions.len(), 3);
         assert_eq!(mesh.triangles.len(), 1);
         assert_eq!(
@@ -314,7 +323,7 @@ mod tests {
         save_stl_atomic(&path, &mesh).unwrap();
         let bytes = fs::read(&path).unwrap();
         assert_eq!(bytes.len(), 84 + 50);
-        let (loaded, report) = load_stl(&path).unwrap();
+        let (loaded, report) = load_stl(&path, |_, _| {}).unwrap();
         assert_eq!(loaded.positions, mesh.positions);
         assert_eq!(loaded.triangles.len(), 1);
         assert_eq!(report.output_triangles, 1);
@@ -328,7 +337,7 @@ mod tests {
         let mesh = Mesh::new(vec![Vec3::ZERO, Vec3::X, Vec3::Y], vec![[0, 1, 2]]).unwrap();
         save_stl_atomic(&path, &mesh).unwrap();
         assert_ne!(fs::read(&path).unwrap(), b"old contents");
-        assert!(load_stl(&path).is_ok());
+        assert!(load_stl(&path, |_, _| {}).is_ok());
         assert!(fs::read_dir(directory.path()).unwrap().all(|entry| {
             !entry
                 .unwrap()
@@ -345,7 +354,10 @@ mod tests {
         let mut file = File::create(&path).unwrap();
         file.write_all(b"not an stl").unwrap();
         drop(file);
-        assert!(matches!(load_stl(&path), Err(StlError::Read { .. })));
+        assert!(matches!(
+            load_stl(&path, |_, _| {}),
+            Err(StlError::Read { .. })
+        ));
     }
 
     #[test]
@@ -391,7 +403,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let path = directory.path().join("input.stl");
         fs::write(&path, bytes).unwrap();
-        load_stl(&path)
+        load_stl(&path, |_, _| {})
     }
 
     fn binary(header: &[u8], triangles: &[[[f32; 3]; 3]]) -> Vec<u8> {
