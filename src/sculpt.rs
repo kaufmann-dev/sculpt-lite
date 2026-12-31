@@ -1,7 +1,13 @@
 //! The brushes. Every dab first splits triangles that are too coarse for the brush, then moves the
 //! vertices below it.
 
-use std::fmt;
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    fmt,
+    iter::Sum,
+    ops::{Add, Div},
+};
 
 use glam::Vec3;
 use rayon::prelude::*;
@@ -9,7 +15,10 @@ use smallvec::SmallVec;
 
 use crate::{
     history::{LocalEdit, MaskChange, PositionChange},
-    mesh::{EdgeSplit, Marks, Mesh, PARALLEL_THRESHOLD, RayHit, positions_form_valid_triangle},
+    mesh::{
+        EdgeSplit, Marks, Mesh, PARALLEL_THRESHOLD, RayHit, TopologyEdit,
+        positions_form_valid_triangle, triangle_quality,
+    },
 };
 
 /// The distance between two dabs as a fraction of the brush radius.
@@ -25,6 +34,9 @@ const FACE_LIMIT: usize = 8_000_000;
 /// from there.
 /// An even surface needs less than half as many, but a crumpled one has a lot more area.
 const MAX_ADDED_FACES: usize = 16_000;
+
+/// Faces that meet at a smaller angle than this form a smooth surface.
+const SMOOTH_COSINE: f32 = 0.85;
 
 const COARSE_WARNING: &str = "The triangles are too coarse for this brush; use a larger brush, add detail under the brush, or voxel-remesh the mesh";
 const FACE_LIMIT_WARNING: &str =
@@ -132,11 +144,11 @@ impl SculptTool {
     const fn angle_fade(self) -> Option<[f32; 2]> {
         match self {
             Self::Grab | Self::Smooth | Self::Shrink => None,
-            // These level the surface, which steep sides cannot follow without folding.
-            Self::Clay | Self::Flatten => Some([0.0, 0.5]),
+            // These level the surface, which steep sides cannot follow.
+            Self::Clay | Self::Flatten => Some([-0.2, 0.7]),
             // Steep sides move along with the top. They would be sheared otherwise.
             Self::Draw | Self::Crease | Self::Inflate | Self::Pinch | Self::Mask => {
-                Some([-0.5, 0.0])
+                Some([-0.9, 0.1])
             }
         }
     }
@@ -303,7 +315,8 @@ struct StrokeState {
     symmetry_center: Vec3,
     /// Vertices from here on were added by this stroke.
     first_added_vertex: u32,
-    splits: Vec<EdgeSplit>,
+    /// How the stroke changed the triangles, in order.
+    topology: Vec<TopologyEdit>,
     moved: bool,
     /// The first position and mask of every older vertex that changed.
     positions: Vec<(u32, Vec3)>,
@@ -393,6 +406,10 @@ struct Local {
     normal: Vec3,
     /// The share of the surface that belongs to the vertex.
     area: f32,
+    /// The cosine of the largest angle between the vertex normal and a face around the vertex.
+    flatness: f32,
+    /// The shape of the worst triangle around the vertex: 1 if equilateral, 0 if collapsed.
+    quality: f32,
     falloff: f32,
     /// Strength, falloff, angle, and mask combined.
     influence: f32,
@@ -480,7 +497,7 @@ impl SculptEngine {
         self.active = Some(StrokeState {
             symmetry_center,
             first_added_vertex: mesh.positions.len() as u32,
-            splits: Vec::new(),
+            topology: Vec::new(),
             moved: false,
             positions: Vec::new(),
             masks: Vec::new(),
@@ -579,6 +596,7 @@ impl SculptEngine {
 
     /// Splits the faces that the grab has stretched.
     fn split_stretched_faces(&mut self, mesh: &mut Mesh, detail: f32, mut faces: Vec<u32>) {
+        let stretched = faces.clone();
         let face_limit = face_limit(mesh);
         // Every round can reach the vertices added by the one before.
         for _ in 0..8 {
@@ -601,6 +619,7 @@ impl SculptEngine {
             );
             self.adopt_splits(mesh, splits);
         }
+        self.repair_faces(mesh, stretched);
     }
 
     /// Takes the vertex IDs changed by the latest brush sample. Some can occur several times.
@@ -747,7 +766,7 @@ impl SculptEngine {
             let direction = if inverted { -1.0 } else { 1.0 };
             return self.paint_mask(mesh, &proposals, &amounts, direction);
         }
-        let moves = proposals
+        let mut moves = proposals
             .iter()
             .zip(amounts)
             .map(|(proposal, amount)| {
@@ -755,7 +774,10 @@ impl SculptEngine {
                 let movement = limited * amount + repeated * proposal.influence;
                 (proposal.vertex, movement / proposal.influence_sum)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if !matches!(tool, SculptTool::Smooth | SculptTool::Shrink) {
+            self.even_out(mesh, samples.len(), &mut moves);
+        }
         self.displace(mesh, moves, Mover::Brush).is_some()
     }
 
@@ -819,6 +841,13 @@ impl SculptEngine {
             }
         }
 
+        if add_detail {
+            for side in 0..samples.len() {
+                let faces = mesh.faces_around(&self.passes[side].vertices);
+                self.repair_faces(mesh, faces);
+            }
+        }
+
         let stroke = self.active.as_mut().expect("the stroke is active");
         for (guide, sample) in stroke.guides.iter_mut().zip(&samples) {
             guide.advance(sample.center, radius);
@@ -832,6 +861,14 @@ impl SculptEngine {
             }
         }
         samples
+    }
+
+    /// Improves the triangles that the brush has squeezed or stretched, without changing the shape.
+    fn repair_faces(&mut self, mesh: &mut Mesh, faces: Vec<u32>) {
+        let stroke = self.active.as_mut().expect("the stroke is active");
+        let changed = mesh.turn_bad_edges(faces, &mut stroke.topology);
+        self.updated_vertices
+            .extend(mesh.update_deformed_faces(&changed));
     }
 
     /// Gives the vertices added by splits the average state of both ends of their edge.
@@ -878,7 +915,9 @@ impl SculptEngine {
                 influences: [0, 1].map(|side| (first.1[side] + second.1[side]) * 0.5),
             });
         }
-        stroke.splits.extend(splits);
+        stroke
+            .topology
+            .extend(splits.into_iter().map(TopologyEdit::Split));
     }
 
     /// Computes position, normal, area, and influence of the vertices of a pass.
@@ -897,18 +936,34 @@ impl SculptEngine {
             .map(|vertex| mesh.positions[vertex as usize]);
         let facing = (b - a).cross(c - a).dot(sample.normal);
         let orientation = if facing < 0.0 { -1.0 } else { 1.0 };
+        self.pass_slots
+            .assign(vertices.iter().copied(), mesh.positions.len());
+        // Around an edge, the way along the surface is longer than the straight one. The strength
+        // has to follow it, or neighboring vertices would move differently and tear the surface.
+        let is_bent = vertices
+            .iter()
+            .any(|&vertex| mesh.normals[vertex as usize].dot(sample.normal) * orientation < 0.5);
+        let distances = (is_bent && tool != SculptTool::Grab)
+            .then(|| surface_distances(mesh, vertices, &self.pass_slots, sample));
         let mut locals = map_items(vertices.len(), |index| {
             let vertex = vertices[index] as usize;
             let position = mesh.positions[vertex];
-            let area = mesh.topology.vertex_triangles[vertex]
-                .iter()
-                .map(|&face| {
-                    let [a, b, c] =
-                        mesh.triangles[face as usize].map(|vertex| mesh.positions[vertex as usize]);
-                    (b - a).cross(c - a).length() / 6.0
-                })
-                .sum();
-            let distance = position.distance(sample.center) / settings.radius;
+            let normal = mesh.normals[vertex];
+            let (mut area, mut quality, mut cosine) = (0.0, 1.0_f32, 1.0_f32);
+            for &face in &mesh.topology.vertex_triangles[vertex] {
+                let corners =
+                    mesh.triangles[face as usize].map(|vertex| mesh.positions[vertex as usize]);
+                let [a, b, c] = corners;
+                let cross = (b - a).cross(c - a);
+                let length = cross.length();
+                area += length / 6.0;
+                quality = quality.min(triangle_quality(corners));
+                cosine = cosine.min(cross.dot(normal) / length.max(f32::MIN_POSITIVE));
+            }
+            let distance = match &distances {
+                Some(distances) => distances[index],
+                None => position.distance(sample.center),
+            } / settings.radius;
             let falloff = brush_falloff(distance, settings.hardness);
             let shape = if tool == SculptTool::Crease {
                 sharp_falloff(distance, settings.hardness)
@@ -922,18 +977,29 @@ impl SculptEngine {
             };
             Local {
                 position,
-                normal: mesh.normals[vertex] * orientation,
+                normal: normal * orientation,
                 area,
+                flatness: cosine,
+                quality,
                 falloff,
                 influence: settings.strength * sample.pressure.min(1.0) * shape * unmasked,
             }
         });
         if let Some([hidden, visible]) = tool.angle_fade() {
             let normal = brush_frame(&locals, sample).normal;
-            for local in &mut locals {
-                let cosine = local.normal.dot(normal);
-                let facing = ((cosine - hidden) / (visible - hidden)).clamp(0.0, 1.0);
-                local.influence *= facing * facing * (3.0 - 2.0 * facing);
+            let facing = locals
+                .iter()
+                .map(|local| {
+                    let facing = (local.normal.dot(normal) - hidden) / (visible - hidden);
+                    let facing = facing.clamp(0.0, 1.0);
+                    facing * facing * (3.0 - 2.0 * facing)
+                })
+                .collect::<Vec<_>>();
+            if facing.iter().any(|&facing| facing < 1.0) {
+                let facing = spread_out(mesh, vertices, &self.pass_slots, facing);
+                for (local, facing) in locals.iter_mut().zip(facing) {
+                    local.influence *= facing;
+                }
             }
         }
         pass.locals = locals;
@@ -986,32 +1052,51 @@ impl SculptEngine {
             let across = (sample.center - local.position).reject_from_normalized(frame.normal);
             line.map_or(across, |line| across.reject_from_normalized(line))
         };
+        // How far the brush may move the surface.
+        let peak = {
+            let inward = match tool {
+                SculptTool::Crease => !inverted,
+                SculptTool::Draw | SculptTool::Clay | SculptTool::Inflate => inverted,
+                _ => false,
+            };
+            let thickness = if inward {
+                let direction = (tool != SculptTool::Inflate).then_some(-frame.normal);
+                wall_thickness(mesh, locals, direction, radius)
+            } else {
+                f32::INFINITY
+            };
+            (radius * PEAK).min(thickness * 0.5)
+        };
         match tool {
             SculptTool::Grab | SculptTool::Mask => vec![Motion::default(); locals.len()],
             SculptTool::Draw => {
-                let motion = limited(frame.normal * (direction * radius * PEAK));
+                let motion = limited(frame.normal * (direction * peak));
                 vec![motion; locals.len()]
             }
-            SculptTool::Inflate => map_items(locals.len(), |index| {
-                let neighbors = &mesh.topology.vertex_neighbors[vertices[index] as usize];
-                let sum = neighbors
-                    .iter()
-                    .map(|&neighbor| mesh.normals[neighbor as usize])
-                    .sum::<Vec3>();
-                let own = locals[index].normal;
-                let sum = if mesh.normals[vertices[index] as usize].dot(own) < 0.0 {
-                    -sum
-                } else {
-                    sum
-                };
-                let normal = (sum + own).try_normalize().unwrap_or(own);
-                limited(normal * (direction * radius * PEAK))
-            }),
+            SculptTool::Inflate => {
+                self.pass_slots
+                    .assign(vertices.iter().copied(), mesh.positions.len());
+                // The normals of single vertices would turn every small bump into a big one.
+                let normals = locals.iter().map(|local| local.normal).collect();
+                spread_out(mesh, vertices, &self.pass_slots, normals)
+                    .into_iter()
+                    .zip(locals)
+                    .map(|(normal, local)| {
+                        let mut normal = normal.try_normalize().unwrap_or(local.normal);
+                        if inverted {
+                            // The sides of an edge would run into each other on the way inwards.
+                            let shared = frame.normal * normal.dot(frame.normal).max(0.0);
+                            normal = (normal * 0.35 + shared).normalize_or(normal);
+                        }
+                        limited(normal * (direction * peak))
+                    })
+                    .collect()
+            }
             SculptTool::Clay => {
                 let top = frame.origin + frame.normal * (direction * radius * 0.25);
                 map_items(locals.len(), |index| {
                     let height = (top - locals[index].position).dot(frame.normal) * direction;
-                    limited(frame.normal * (direction * height.clamp(0.0, radius * 0.5)))
+                    limited(frame.normal * (direction * height.clamp(0.0, peak * 1.25)))
                 })
             }
             SculptTool::Crease => map_items(locals.len(), |index| {
@@ -1021,12 +1106,14 @@ impl SculptEngine {
                 let reach = local.falloff
                     / sharp_falloff(distance, settings.hardness).max(f32::MIN_POSITIVE);
                 Motion {
-                    limited: frame.normal * (-direction * radius * PEAK),
+                    limited: frame.normal * (-direction * peak),
                     repeated: toward_line(local) * (1.5 * rate * reach),
                 }
             }),
             SculptTool::Pinch => map_items(locals.len(), |index| {
-                repeated(toward_line(&locals[index]) * (direction * 2.5 * rate))
+                // Spreading grows with the distance, so it needs less strength.
+                let strength = if inverted { -0.8 } else { 2.5 };
+                repeated(toward_line(&locals[index]) * (strength * rate))
             }),
             SculptTool::Flatten => map_items(locals.len(), |index| {
                 let height = (frame.origin - locals[index].position)
@@ -1047,6 +1134,70 @@ impl SculptEngine {
                     keep_volume(locals, &mut movements);
                 }
                 movements.into_iter().map(repeated).collect()
+            }
+        }
+    }
+
+    /// Slides vertices along the surface to where the triangles are too large, which undoes the
+    /// squeezing and stretching of the brush. The shape stays the same, except where the surface is
+    /// crumpled: it is smoothed there, before the next dabs make it worse.
+    fn even_out(&mut self, mesh: &Mesh, sides: usize, moves: &mut [(u32, Vec3)]) {
+        const STEP: f32 = 0.4;
+
+        self.slots.assign(
+            moves.iter().map(|&(vertex, _)| vertex),
+            mesh.positions.len(),
+        );
+        for pass in &self.passes[..sides] {
+            let slides = map_items(pass.vertices.len(), |index| {
+                let vertex = pass.vertices[index];
+                let local = &pass.locals[index];
+                let topology = &mesh.topology;
+                let squeezed = ((0.6 - local.quality) * 4.0).clamp(0.0, 1.0);
+                let weight = (local.influence * 8.0).min(1.0) * STEP;
+                if weight <= 0.0
+                    || (squeezed <= 0.0 && local.flatness > SMOOTH_COSINE)
+                    || topology.boundary_vertices[vertex as usize]
+                    || topology.non_manifold_vertices[vertex as usize]
+                {
+                    return Vec3::ZERO;
+                }
+                let toward = |neighbors: &[u32]| {
+                    neighbors
+                        .iter()
+                        .map(|&neighbor| mesh.positions[neighbor as usize] - local.position)
+                        .sum::<Vec3>()
+                        / neighbors.len() as f32
+                };
+                let neighbors = &topology.vertex_neighbors[vertex as usize];
+                // A longer way could lead across a small triangle.
+                let shortest = neighbors
+                    .iter()
+                    .map(|&neighbor| mesh.positions[neighbor as usize].distance(local.position))
+                    .fold(f32::INFINITY, f32::min);
+                let toward = |neighbors: &[u32]| toward(neighbors).clamp_length_max(shortest);
+                if local.flatness > SMOOTH_COSINE {
+                    let slide = toward(neighbors).reject_from_normalized(local.normal);
+                    return slide * (squeezed * weight);
+                }
+                match sharp_neighbors(mesh, vertex).as_slice() {
+                    [] => {
+                        toward(neighbors).reject_from_normalized(local.normal) * (squeezed * weight)
+                    }
+                    // A sharp edge stays sharp, so its vertices only slide along it.
+                    &[a, b] if local.flatness > 0.0 => {
+                        let [a_position, b_position] =
+                            [a, b].map(|end| mesh.positions[end as usize]);
+                        let line = (b_position - a_position).normalize_or_zero();
+                        toward(&[a, b]).project_onto_normalized(line) * (squeezed * weight)
+                    }
+                    _ => toward(neighbors) * weight,
+                }
+            });
+            for (&vertex, slide) in pass.vertices.iter().zip(slides) {
+                if let Some(slot) = self.slots.get(vertex) {
+                    moves[slot].1 += slide;
+                }
             }
         }
     }
@@ -1131,7 +1282,7 @@ impl SculptEngine {
         );
         let vertices = moves.iter().map(|&(vertex, _)| vertex).collect::<Vec<_>>();
         let faces = mesh.faces_around(&vertices);
-        limit_movement(mesh, &self.slots, &mut moves, &faces, mover);
+        limit_movement(mesh, &self.slots, &mut moves, &faces);
 
         let stroke = self.active.as_mut().expect("the stroke is active");
         for &(vertex, movement) in &moves {
@@ -1148,7 +1299,8 @@ impl SculptEngine {
             }
         }
         stroke.moved = true;
-        self.updated_vertices = mesh.update_deformed_faces(&faces);
+        self.updated_vertices
+            .extend(mesh.update_deformed_faces(&faces));
         self.sample_committed = true;
         Some(faces)
     }
@@ -1158,21 +1310,21 @@ impl SculptEngine {
         self.sample_committed = false;
     }
 
-    /// Finishes the stroke. A stroke that moved nothing also takes back its splits.
+    /// Finishes the stroke. A stroke that moved nothing also restores the triangles.
     #[must_use]
     pub fn end_stroke(&mut self, mesh: &mut Mesh) -> StrokeOutcome {
         self.clear_step_outputs();
         let Some(stroke) = self.active.take() else {
             return StrokeOutcome::default();
         };
-        let mut splits = stroke.splits;
-        if !stroke.moved && !splits.is_empty() {
-            for split in splits.iter().rev() {
-                mesh.revert_split(split);
+        let mut topology = stroke.topology;
+        if !stroke.moved && !topology.is_empty() {
+            for edit in topology.iter().rev() {
+                mesh.revert_edit(edit);
             }
-            let corners = splits
+            let corners = topology
                 .drain(..)
-                .flat_map(|split| [split.a, split.b])
+                .flat_map(|edit| edit.corners())
                 .filter(|&vertex| vertex < stroke.first_added_vertex)
                 .collect::<Vec<_>>();
             self.updated_vertices = mesh.update_deformed_vertices(&corners);
@@ -1196,7 +1348,7 @@ impl SculptEngine {
             })
             .collect();
         StrokeOutcome {
-            edit: LocalEdit::new(positions, masks).with_splits(splits, mesh),
+            edit: LocalEdit::new(positions, masks).with_topology(topology, mesh),
             warning: stroke.warning,
         }
     }
@@ -1236,6 +1388,148 @@ fn mean_edge_length(mesh: &Mesh, vertices: &[u32]) -> Option<f32> {
     (count != 0).then(|| sum / count as f32)
 }
 
+/// The neighbors to which a vertex has a sharp edge. Along an edge of the model there are two, and
+/// at a corner three or more. A crumpled surface looks like a corner everywhere.
+fn sharp_neighbors(mesh: &Mesh, vertex: u32) -> SmallVec<[u32; 8]> {
+    let normal = |face: u32| {
+        let [a, b, c] = mesh.triangles[face as usize].map(|vertex| mesh.positions[vertex as usize]);
+        (b - a).cross(c - a).normalize_or_zero()
+    };
+    mesh.topology.vertex_neighbors[vertex as usize]
+        .iter()
+        .copied()
+        .filter(
+            |&neighbor| match mesh.topology.faces_at_edge(vertex, neighbor) {
+                &[first, second] => normal(first).dot(normal(second)) < SMOOTH_COSINE,
+                _ => true,
+            },
+        )
+        .collect()
+}
+
+/// The thickness of the object below the brush. Most of the brush has at least this much below it.
+fn wall_thickness(mesh: &Mesh, locals: &[Local], direction: Option<Vec3>, radius: f32) -> f32 {
+    const SAMPLES: usize = 24;
+
+    let strongest = locals
+        .iter()
+        .map(|local| local.influence)
+        .fold(0.0, f32::max);
+    let below = locals
+        .iter()
+        .filter(|local| local.influence > strongest * 0.3)
+        .collect::<Vec<_>>();
+    let mut distances = below
+        .iter()
+        .step_by((below.len() / SAMPLES).max(1))
+        .map(|local| {
+            let direction = direction.unwrap_or(-local.normal);
+            let start = local.position + direction * (radius * 1.0e-3);
+            mesh.raycast(start, direction)
+                .map_or(f32::INFINITY, |hit| hit.distance)
+        })
+        .collect::<Vec<_>>();
+    distances.sort_unstable_by(f32::total_cmp);
+    distances
+        .get(distances.len() / 4)
+        .copied()
+        .unwrap_or(f32::INFINITY)
+}
+
+/// The distance of every vertex from the center of the brush along the surface.
+///
+/// Walks from vertex to vertex in the order of their distance, and across every triangle in a
+/// straight line, so the result does not depend on the directions of the edges.
+fn surface_distances(
+    mesh: &Mesh,
+    vertices: &[u32],
+    slots: &Slots,
+    sample: &BrushSample,
+) -> Vec<f32> {
+    let position = |vertex: u32| mesh.positions[vertex as usize];
+    let mut distances = vec![f32::INFINITY; vertices.len()];
+    let mut is_final = vec![false; vertices.len()];
+    let mut queue = BinaryHeap::new();
+    for start in mesh.triangles[sample.seed_triangle as usize] {
+        if let Some(slot) = slots.get(start) {
+            distances[slot] = position(start).distance(sample.center);
+            // The bits of positive numbers have the same order as the numbers.
+            queue.push(Reverse((distances[slot].to_bits(), slot as u32)));
+        }
+    }
+    while let Some(Reverse((_, slot))) = queue.pop() {
+        let slot = slot as usize;
+        if std::mem::replace(&mut is_final[slot], true) {
+            continue;
+        }
+        let from = vertices[slot];
+        for &face in &mesh.topology.vertex_triangles[from as usize] {
+            let triangle = mesh.triangles[face as usize];
+            let others = match triangle {
+                [a, b, c] if a == from => [b, c],
+                [a, b, c] if b == from => [c, a],
+                [a, b, _] => [a, b],
+            };
+            for [to, side] in [others, [others[1], others[0]]] {
+                let Some(to_slot) = slots.get(to).filter(|&slot| !is_final[slot]) else {
+                    continue;
+                };
+                let mut distance = distances[slot] + position(from).distance(position(to));
+                if let Some(side_slot) = slots.get(side).filter(|&slot| is_final[slot]) {
+                    distance = distance.min(distance_across(
+                        [position(from), position(side), position(to)],
+                        [distances[slot], distances[side_slot]],
+                    ));
+                }
+                if distance < distances[to_slot] {
+                    distances[to_slot] = distance;
+                    queue.push(Reverse((distance.to_bits(), to_slot as u32)));
+                }
+            }
+        }
+    }
+    distances
+}
+
+/// The distance of the third corner of a triangle in a straight line through the opposite edge, if
+/// the distances of both ends of that edge are known.
+fn distance_across([a, b, c]: [Vec3; 3], [from_a, from_b]: [f32; 2]) -> f32 {
+    let edge = b - a;
+    let length = edge.length();
+    // The start in the plane of the triangle, on the other side of the edge.
+    let along = (from_a * from_a - from_b * from_b + length * length) / (2.0 * length);
+    let away = (from_a * from_a - along * along).max(0.0).sqrt();
+    let corner_along = (c - a).dot(edge) / length;
+    let corner_away = (c - a).cross(edge).length() / length;
+    let crossing = along + (corner_along - along) * away / (away + corner_away);
+    if (0.0..=length).contains(&crossing) {
+        (corner_along - along).hypot(corner_away + away)
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// Averages a value with the neighbors a few times, which turns a step into a slope.
+fn spread_out<T>(mesh: &Mesh, vertices: &[u32], slots: &Slots, mut values: Vec<T>) -> Vec<T>
+where
+    T: Copy + Send + Sync + Add<Output = T> + Div<f32, Output = T> + Sum,
+{
+    const PASSES: usize = 6;
+
+    for _ in 0..PASSES {
+        values = map_items(vertices.len(), |index| {
+            let own = values[index];
+            let neighbors = &mesh.topology.vertex_neighbors[vertices[index] as usize];
+            let sum = neighbors
+                .iter()
+                .map(|&neighbor| slots.get(neighbor).map_or(own, |slot| values[slot]))
+                .sum::<T>();
+            (own + sum) / (neighbors.len() + 1) as f32
+        });
+    }
+    values
+}
+
 /// The average surface below the brush.
 fn brush_frame(locals: &[Local], sample: &BrushSample) -> BrushFrame {
     let mut origin = Vec3::ZERO;
@@ -1243,10 +1537,8 @@ fn brush_frame(locals: &[Local], sample: &BrushSample) -> BrushFrame {
     let mut weight_sum = 0.0;
     for local in locals {
         // Surfaces that face away, such as the back of a thin wall, do not count.
-        if local.normal.dot(sample.normal) <= 0.0 {
-            continue;
-        }
-        let weight = local.falloff * local.area;
+        let facing = local.normal.dot(sample.normal).max(0.0);
+        let weight = local.falloff * local.area * facing * facing;
         origin += (local.position - sample.center) * weight;
         normal += local.normal * weight;
         weight_sum += weight;
@@ -1350,13 +1642,7 @@ fn keep_volume(locals: &[Local], movements: &mut [Vec3]) {
 ///
 /// A grab may fold the surface: it moves smoothly as a whole, so dragging it back unfolds it.
 /// Holding back single vertices would crumple it instead.
-fn limit_movement(
-    mesh: &mut Mesh,
-    slots: &Slots,
-    moves: &mut [(u32, Vec3)],
-    faces: &[u32],
-    mover: Mover,
-) {
+fn limit_movement(mesh: &mut Mesh, slots: &Slots, moves: &mut [(u32, Vec3)], faces: &[u32]) {
     /// After this many halvings a vertex stays where it is.
     const MAX_HALVINGS: u8 = 4;
 
@@ -1375,9 +1661,7 @@ fn limit_movement(
                 let movement = slots.get(vertex).map_or(Vec3::ZERO, |slot| moves[slot].1);
                 mesh.positions[vertex as usize] + movement
             });
-            let normal = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a);
             !positions_form_valid_triangle(after)
-                || (mover == Mover::Brush && normal(before).dot(normal(after)) <= 0.0)
         };
         let folded = if unchecked.len() < PARALLEL_THRESHOLD {
             unchecked.iter().copied().filter(folds).collect::<Vec<_>>()
@@ -1853,6 +2137,57 @@ mod tests {
         assert!(height_at(&mesh, 0.99, 0.0) < 0.99);
     }
 
+    /// Strokes along sharp edges once shredded them and filled the memory with triangles.
+    #[test]
+    fn no_tool_tears_sharp_edges_and_everything_can_be_undone() {
+        let mut fin = cube(6);
+        for position in &mut fin.positions {
+            position.y *= 0.03;
+        }
+        fin.rebuild();
+        for tool in SculptTool::ALL {
+            // Grab follows a drag instead of a stroke.
+            if tool == SculptTool::Grab {
+                continue;
+            }
+            for invert in [false, true] {
+                let mut mesh = fin.clone();
+                let mut settings = settings(tool, 0.2);
+                settings.invert = invert;
+                let mut edits = Vec::new();
+                for height in [1.0, 0.97] {
+                    let line = [Vec3::new(-0.3, 0.0, height), Vec3::new(0.3, 0.0, height)];
+                    edits.push(stroke(&mut mesh, tool, &settings, line).edit);
+                }
+                let name = format!("{tool}, inverted: {invert}");
+                mesh.validate().unwrap();
+                assert_eq!(mesh.topology.boundary_edge_count(), 0, "{name}");
+                assert!(
+                    mesh.triangles.len() < 60_000,
+                    "{name} {}",
+                    mesh.triangles.len()
+                );
+                let folded = (0..mesh.triangles.len())
+                    .filter(|&face| {
+                        let triangle = mesh.triangles[face];
+                        let [a, b, c] = triangle.map(|vertex| mesh.positions[vertex as usize]);
+                        let cross = (b - a).cross(c - a);
+                        triangle
+                            .iter()
+                            .any(|&vertex| cross.dot(mesh.normals[vertex as usize]) < 0.0)
+                    })
+                    .count();
+                assert!(folded * 50 < mesh.triangles.len(), "{name} {folded}");
+                for edit in edits.iter().rev() {
+                    let _ = edit.apply_before(&mut mesh);
+                }
+                assert_eq!(mesh.positions, fin.positions, "{name}");
+                assert_eq!(mesh.triangles, fin.triangles, "{name}");
+                assert_eq!(mesh.mask, fin.mask, "{name}");
+            }
+        }
+    }
+
     #[test]
     fn grab_follows_the_pointer_and_splits_what_it_stretches() {
         let mut mesh = cube(1);
@@ -2015,10 +2350,10 @@ mod tests {
             let mut mesh = mesh.clone();
             let line = [Vec3::new(0.6, 0.0, 0.0), Vec3::new(0.99, 0.0, 0.0)];
             let _ = stroke(&mut mesh, tool, &settings(tool, 0.4), line);
-            // The sharp rim belongs to the back as well and may move a little.
+            // The effect fades out around the rim. A sudden end there would tear the surface.
             for position in mesh.positions.iter().filter(|p| p.z < -0.048) {
-                let inside = position.x.abs() < 0.99 && position.y.abs() < 0.99;
-                let allowed = if inside { 1.0e-6 } else { 0.004 };
+                let inside = position.x.abs() < 0.8 && position.y.abs() < 0.8;
+                let allowed = if inside { 1.0e-6 } else { 0.01 };
                 assert!((position.z + 0.05).abs() < allowed, "{tool} {position}");
             }
         }

@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use crate::mesh::{EdgeSplit, Mesh, MeshError};
+use crate::mesh::{Mesh, MeshError, TopologyEdit};
 
 /// Default memory budget shared by undo and redo entries (512 MiB).
 pub const DEFAULT_HISTORY_BUDGET: usize = 512 * 1024 * 1024;
@@ -28,7 +28,8 @@ pub struct MaskChange {
     pub after: f32,
 }
 
-/// Exact editable values changed by a brush stroke or mask command, and the edges it split.
+/// Exact editable values changed by a brush stroke or mask command, and how it changed the
+/// triangles.
 ///
 /// Changes are sorted by vertex ID. Applying them only touches the edited region: normals, BVH
 /// branches, and renderer data are refreshed locally.
@@ -36,9 +37,9 @@ pub struct MaskChange {
 pub struct LocalEdit {
     pub positions: Vec<PositionChange>,
     pub masks: Vec<MaskChange>,
-    /// Splits in the order in which they happened.
-    splits: Vec<EdgeSplit>,
-    /// Where the vertices added by `splits` are after the edit.
+    /// Splits and turns of edges in the order in which they happened.
+    topology: Vec<TopologyEdit>,
+    /// Where the vertices added by the splits are after the edit.
     added_positions: Vec<Vec3>,
 }
 
@@ -56,33 +57,37 @@ impl LocalEdit {
         }
     }
 
-    /// Adds the splits that happened during the edit. `positions` must only list older vertices.
+    /// Adds the changes of the triangles. `positions` must only list older vertices.
     #[must_use]
-    pub fn with_splits(mut self, splits: Vec<EdgeSplit>, mesh: &Mesh) -> Self {
-        self.added_positions = splits
+    pub fn with_topology(mut self, topology: Vec<TopologyEdit>, mesh: &Mesh) -> Self {
+        self.added_positions = topology
             .iter()
-            .map(|split| mesh.positions[split.vertex as usize])
+            .filter_map(|edit| match edit {
+                TopologyEdit::Split(split) => Some(mesh.positions[split.vertex as usize]),
+                TopologyEdit::Turn(_) => None,
+            })
             .collect();
-        self.splits = splits;
+        self.topology = topology;
         self
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.positions.is_empty() && self.masks.is_empty() && self.splits.is_empty()
+        self.positions.is_empty() && self.masks.is_empty() && self.topology.is_empty()
     }
 
     /// Whether an exported file would differ.
     #[must_use]
     pub fn changes_geometry(&self) -> bool {
-        !self.positions.is_empty() || !self.splits.is_empty()
+        !self.positions.is_empty() || !self.topology.is_empty()
     }
 
     #[must_use]
     pub fn byte_len(&self) -> usize {
         self.positions.len() * size_of::<PositionChange>()
             + self.masks.len() * size_of::<MaskChange>()
-            + self.splits.len() * (size_of::<EdgeSplit>() + size_of::<Vec3>())
+            + self.topology.len() * size_of::<TopologyEdit>()
+            + self.added_positions.len() * size_of::<Vec3>()
     }
 
     #[must_use]
@@ -97,12 +102,11 @@ impl LocalEdit {
 
     fn apply(&self, mesh: &mut Mesh, after: bool) -> Vec<u32> {
         if after {
-            for split in &self.splits {
-                mesh.apply_split(split);
+            for edit in &self.topology {
+                mesh.apply_edit(edit);
             }
-            for (split, &position) in self.splits.iter().zip(&self.added_positions) {
-                mesh.positions[split.vertex as usize] = position;
-            }
+            let first_added = mesh.positions.len() - self.added_positions.len();
+            mesh.positions[first_added..].copy_from_slice(&self.added_positions);
         }
         let mut moved = Vec::with_capacity(self.positions.len());
         for change in &self.positions {
@@ -116,15 +120,15 @@ impl LocalEdit {
             }
         }
         if !after {
-            for split in self.splits.iter().rev() {
-                mesh.revert_split(split);
+            for edit in self.topology.iter().rev() {
+                mesh.revert_edit(edit);
             }
         }
         // The corners of split faces stand for the added vertices, which may be gone.
         moved.extend(
-            self.splits
+            self.topology
                 .iter()
-                .flat_map(|split| [split.a, split.b, split.vertex])
+                .flat_map(TopologyEdit::corners)
                 .filter(|&vertex| (vertex as usize) < mesh.positions.len()),
         );
 

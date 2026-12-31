@@ -192,6 +192,41 @@ pub struct EdgeSplit {
     pub faces: SmallVec<[(u32, u32); 2]>,
 }
 
+/// The edge between two triangles, turned so that it connects their other corners.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeTurn {
+    faces: [u32; 2],
+    /// The corners of both faces before the turn.
+    before: [[u32; 3]; 2],
+    after: [[u32; 3]; 2],
+}
+
+/// One change of the triangles during a stroke. A list of them can be taken back from the end.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TopologyEdit {
+    Split(EdgeSplit),
+    Turn(EdgeTurn),
+}
+
+impl TopologyEdit {
+    /// Vertices whose faces include all faces that changed.
+    pub fn corners(&self) -> SmallVec<[u32; 4]> {
+        match self {
+            Self::Split(split) => SmallVec::from_slice(&[split.a, split.b, split.vertex]),
+            Self::Turn(turn) => {
+                let [[a, b, c], other] = turn.before;
+                let mut corners = SmallVec::from_slice(&[a, b, c]);
+                corners.extend(
+                    other
+                        .into_iter()
+                        .filter(|corner| ![a, b, c].contains(corner)),
+                );
+                corners
+            }
+        }
+    }
+}
+
 impl Default for MeshBvh {
     fn default() -> Self {
         Self {
@@ -863,6 +898,163 @@ impl Mesh {
         topology.non_manifold_vertices.push(split.faces.len() > 2);
         let normal = self.vertex_normal(vertex);
         self.normals.push(normal);
+    }
+
+    /// Turns badly shaped triangles into better ones, starting with `faces`. Only edges on a nearly
+    /// flat part of the surface are turned, so the shape stays the same.
+    ///
+    /// Every turn makes the worse of two triangles better, so this always comes to an end. Returns
+    /// the changed faces, whose normals and bounds the caller refreshes.
+    pub(crate) fn turn_bad_edges(
+        &mut self,
+        mut faces: Vec<u32>,
+        edits: &mut Vec<TopologyEdit>,
+    ) -> Vec<u32> {
+        // Most bad triangles cannot be improved, which is found out faster on all cores.
+        if faces.len() >= PARALLEL_THRESHOLD / 4 {
+            faces = faces
+                .into_par_iter()
+                .with_min_len(256)
+                .filter(|&face| self.best_turn(face).is_some())
+                .collect();
+        }
+        let mut changed = Vec::new();
+        while let Some(face) = faces.pop() {
+            if let Some(turn) = self.best_turn(face) {
+                self.exchange_corners(turn.faces, turn.before, turn.after);
+                edits.push(TopologyEdit::Turn(turn));
+                faces.extend(turn.faces);
+                changed.extend(turn.faces);
+            }
+        }
+        changed
+    }
+
+    fn best_turn(&self, face: u32) -> Option<EdgeTurn> {
+        const GOOD: f32 = 0.5;
+
+        let triangle = self.triangles[face as usize];
+        if self.face_quality(triangle) >= GOOD {
+            return None;
+        }
+        triangle_edges(triangle)
+            .into_iter()
+            .filter_map(|(a, b)| self.possible_turn(a, b))
+            .max_by(|left, right| left.1.total_cmp(&right.1))
+            .map(|(turn, _)| turn)
+    }
+
+    fn face_quality(&self, triangle: [u32; 3]) -> f32 {
+        triangle_quality(triangle.map(|vertex| self.positions[vertex as usize]))
+    }
+
+    /// The turn of an edge and by how much it improves the worse triangle, unless it would change
+    /// the shape or makes no difference.
+    fn possible_turn(&self, a: u32, b: u32) -> Option<(EdgeTurn, f32)> {
+        let &[first, second] = self.topology.faces_at_edge(a, b) else {
+            return None;
+        };
+        let before = [first, second].map(|face| self.triangles[face as usize]);
+        // Put the edge first, so that the first face goes from `a` to `b` and the second one back.
+        let turned = |triangle: [u32; 3], from: u32, to: u32| match triangle {
+            [x, y, z] if (x, y) == (from, to) => Some(z),
+            [x, y, z] if (y, z) == (from, to) => Some(x),
+            [x, y, z] if (z, x) == (from, to) => Some(y),
+            _ => None,
+        };
+        let (a, b) = if turned(before[0], a, b).is_some() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let c = turned(before[0], a, b)?;
+        let d = turned(before[1], b, a)?;
+        if c == d {
+            return None;
+        }
+        let after = [[a, d, c], [d, b, c]];
+        let worst =
+            |faces: [[u32; 3]; 2]| self.face_quality(faces[0]).min(self.face_quality(faces[1]));
+        let (old, new) = (worst(before), worst(after));
+        if new < old * 1.05 + 0.01 {
+            return None;
+        }
+        let [a_at, b_at, c_at, d_at] = [a, b, c, d].map(|vertex| self.positions[vertex as usize]);
+        let cross = |[a, b, c]: [u32; 3]| {
+            let [a, b, c] = [a, b, c].map(|vertex| self.positions[vertex as usize]);
+            (b - a).cross(c - a)
+        };
+        // The distance between both edges is how far the surface moves.
+        let (old_edge, new_edge) = (b_at - a_at, d_at - c_at);
+        let across = old_edge.cross(new_edge).try_normalize()?;
+        let gap = (c_at - a_at).dot(across).abs();
+        let length = old_edge.length().max(new_edge.length());
+        let normal = cross(before[0]) + cross(before[1]);
+        let stays_flat = gap < length * 0.03
+            && after.iter().all(|&face| {
+                let cross = cross(face);
+                cross.dot(normal) > 0.8 * cross.length() * normal.length()
+            });
+        let turn = EdgeTurn {
+            faces: [first, second],
+            before,
+            after,
+        };
+        let is_free = || self.topology.faces_at_edge(c, d).is_empty();
+        (stays_flat && is_free()).then_some((turn, new - old))
+    }
+
+    /// Gives two faces with a common edge other corners, which turns the edge.
+    fn exchange_corners(&mut self, faces: [u32; 2], from: [[u32; 3]; 2], to: [[u32; 3]; 2]) {
+        let missing = |from: [u32; 3], other: [u32; 3]| {
+            from.into_iter()
+                .find(|corner| !other.contains(corner))
+                .expect("a turn exchanges one corner of each face")
+        };
+        let [first, second] = faces;
+        let (first_loses, first_gains) = (missing(from[0], to[0]), missing(to[0], from[0]));
+        let (second_loses, second_gains) = (missing(from[1], to[1]), missing(to[1], from[1]));
+        self.triangles[first as usize] = to[0];
+        self.triangles[second as usize] = to[1];
+
+        let topology = &mut self.topology;
+        topology.rename_edge(
+            edge_key(first_loses, second_loses),
+            edge_key(first_gains, second_gains),
+        );
+        topology.replace_edge_face(edge_key(first_loses, second_gains), first, second);
+        topology.replace_edge_face(edge_key(second_loses, first_gains), second, first);
+        let neighbors = &mut topology.vertex_neighbors;
+        neighbors[first_loses as usize].retain(|vertex| *vertex != second_loses);
+        neighbors[second_loses as usize].retain(|vertex| *vertex != first_loses);
+        neighbors[first_gains as usize].push(second_gains);
+        neighbors[second_gains as usize].push(first_gains);
+        let triangles = &mut topology.vertex_triangles;
+        triangles[first_loses as usize].retain(|face| *face != first);
+        triangles[second_loses as usize].retain(|face| *face != second);
+        triangles[first_gains as usize].push(first);
+        triangles[second_gains as usize].push(second);
+        topology.changes.faces.extend(faces);
+    }
+
+    /// Repeats a change that was valid before, in its original order.
+    pub(crate) fn apply_edit(&mut self, edit: &TopologyEdit) {
+        match edit {
+            TopologyEdit::Split(split) => self.apply_split(split),
+            TopologyEdit::Turn(turn) => {
+                self.exchange_corners(turn.faces, turn.before, turn.after);
+            }
+        }
+    }
+
+    /// Takes back the latest change that is still in the mesh.
+    pub(crate) fn revert_edit(&mut self, edit: &TopologyEdit) {
+        match edit {
+            TopologyEdit::Split(split) => self.revert_split(split),
+            TopologyEdit::Turn(turn) => {
+                self.exchange_corners(turn.faces, turn.after, turn.before);
+            }
+        }
     }
 
     /// Takes back the latest split that is still in the mesh. The caller refreshes the normals and
@@ -1580,6 +1772,12 @@ pub(crate) fn soup_shading(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<(V
         *cosine = sharpness(*cosine);
     }
     shading
+}
+
+/// The shape of a triangle: 1 if all sides are equal, 0 if it has no area.
+pub(crate) fn triangle_quality([a, b, c]: [Vec3; 3]) -> f32 {
+    let edges = (b - a).length_squared() + (c - a).length_squared() + (c - b).length_squared();
+    (b - a).cross(c - a).length() * 3.464 / edges.max(f32::MIN_POSITIVE)
 }
 
 /// The cosine of the angle between a face and a vertex normal.
@@ -2376,6 +2574,42 @@ pub(crate) mod tests {
                 node = parent;
             }
         }
+    }
+
+    #[test]
+    fn turned_edges_improve_triangles_and_can_be_taken_back() {
+        // A flat strip whose points were pushed to one side.
+        let mut mesh = square();
+        refine(&mut mesh, Vec3::ZERO, 10.0, 0.2);
+        for position in &mut mesh.positions {
+            if position.x.abs() < 0.9 && position.y.abs() < 0.9 {
+                position.x += position.y * 0.4 * (1.0 - position.x.abs());
+            }
+        }
+        mesh.rebuild();
+        let original = mesh.clone();
+        let quality = |mesh: &Mesh| {
+            let sum = mesh.triangles.iter().map(|&face| mesh.face_quality(face));
+            sum.sum::<f32>() / mesh.triangles.len() as f32
+        };
+        let mut edits = Vec::new();
+        let faces = (0..mesh.triangles.len() as u32).collect();
+        let changed = mesh.turn_bad_edges(faces, &mut edits);
+        mesh.update_deformed_faces(&changed);
+        assert!(!edits.is_empty());
+        assert!(quality(&mesh) > quality(&original));
+        assert_consistent(&mesh);
+        for edit in edits.iter().rev() {
+            mesh.revert_edit(edit);
+        }
+        mesh.update_deformed_faces(&changed);
+        assert_eq!(mesh.triangles, original.triangles);
+        assert_consistent(&mesh);
+        for edit in &edits {
+            mesh.apply_edit(edit);
+        }
+        mesh.update_deformed_faces(&changed);
+        assert_consistent(&mesh);
     }
 
     fn refine(mesh: &mut Mesh, center: Vec3, radius: f32, target: f32) -> Vec<EdgeSplit> {
