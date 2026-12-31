@@ -2,7 +2,7 @@
 //! folder for the pictures, `SCULPT_LITE_MODELS` a list of STL files separated by colons.
 
 use std::{
-    f32::consts::{PI, TAU},
+    f32::consts::{FRAC_PI_2, PI, TAU},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
@@ -17,7 +17,7 @@ use glam::{Quat, Vec3};
 use crate::{
     camera::{Camera, CameraFrame},
     look::Look,
-    mesh::{Mesh, TriangleSoupBuilder},
+    mesh::{Mesh, TriangleSoupBuilder, triangle_quality},
     renderer::render_offscreen,
     sculpt::{
         Accumulation, BrushSample, BrushSettings, DAB_SPACING, DabKind, SculptEngine, SculptTool,
@@ -340,6 +340,17 @@ fn shapes() -> Vec<(&'static str, Mesh)> {
         .for_each(|p| *p = *p * 0.01 + Vec3::new(40.0, -25.0, 60.0));
     let mut huge = extruded(&half_disk, 0.3);
     huge.iter_mut().flatten().for_each(|p| *p *= 20_000.0);
+    // CAD programs export rounded edges as long strips, some of which are hardly wide at all.
+    let mut rounded = Vec::new();
+    let centers = [(0.9, 0.4), (-0.9, 0.4), (-0.9, -0.4), (0.9, -0.4)];
+    for (quarter, (x, y)) in centers.into_iter().enumerate() {
+        for step in 0..=14 {
+            let angle = (quarter as f32 + step as f32 / 14.0) * FRAC_PI_2;
+            let (sin, cos) = angle.sin_cos();
+            let point = (x + cos * 0.05, y + sin * 0.05);
+            rounded.extend([point, (point.0 - sin * 2.0e-5, point.1 + cos * 2.0e-5)]);
+        }
+    }
     let wedge = [
         (0.0, 0.0),
         (1.0, -0.02),
@@ -356,6 +367,7 @@ fn shapes() -> Vec<(&'static str, Mesh)> {
             turned(48, &[(0.0, -0.01), (1.0, -0.01), (1.0, 0.01), (0.0, 0.01)]),
         ),
         ("wedge", from_faces(extruded(&wedge, 0.8))),
+        ("rounded edges", from_faces(extruded(&rounded, 2.0))),
         ("smooth ball", ball(200, 100)),
         ("coarse ball", ball(8, 5)),
         ("rough ball", rough),
@@ -408,7 +420,7 @@ impl Case {
             .into_iter()
             .flat_map(|tool| [false, true].map(|invert| (tool, invert)))
             .filter(|&(tool, invert)| !invert || tool.can_invert())
-            .flat_map(|(tool, invert)| [0.03, 0.12].map(|size| Self { tool, invert, size }))
+            .flat_map(|(tool, invert)| [0.01, 0.03, 0.12].map(|size| Self { tool, invert, size }))
             .collect()
     }
 }
@@ -431,7 +443,7 @@ fn is_tangled(mesh: &Mesh, vertex: u32) -> bool {
     !mesh.topology.non_manifold_vertices[vertex as usize] && is_folded(mesh, vertex)
 }
 
-/// Goes over two places of a model several times. Half of the strokes are at its sharpest edges,
+/// Goes over two places of a model several times: at its sharpest edge and at its worst triangles,
 /// because brushes break there first. Returns what the damaged place looks like from outside.
 fn try_out(original: &Mesh, case: Case) -> (Mesh, Damage, [Vec3; 2], f32) {
     let Case { tool, invert, size } = case;
@@ -481,7 +493,19 @@ fn try_out(original: &Mesh, case: Case) -> (Mesh, Damage, [Vec3; 2], f32) {
                 .into_iter()
                 .max_by(|a, b| sharpness(a).total_cmp(&sharpness(b)))
         } else {
-            candidates.pop()
+            // The worst triangles come next.
+            let quality = |&(vertex, _): &(u32, Vec3)| {
+                original.topology.vertex_triangles[vertex as usize]
+                    .iter()
+                    .map(|&face| {
+                        let corners = original.triangles[face as usize];
+                        triangle_quality(corners.map(|v| original.positions[v as usize]))
+                    })
+                    .fold(1.0, f32::min)
+            };
+            candidates
+                .into_iter()
+                .min_by(|a, b| quality(a).total_cmp(&quality(b)))
         }
         .expect("a model is visible from outside");
         let start = original.positions[vertex as usize];
@@ -560,7 +584,10 @@ fn try_out(original: &Mesh, case: Case) -> (Mesh, Damage, [Vec3; 2], f32) {
             is_narrow && height > radius * 0.1
         })
         .count();
-    damage.added_faces = mesh.triangles.len() - original.triangles.len();
+    damage.added_faces = mesh
+        .triangles
+        .len()
+        .saturating_sub(original.triangles.len());
     let state = |mesh: &Mesh| {
         (
             mesh.topology.boundary_edge_count(),
@@ -685,7 +712,7 @@ fn try_every_tool_on_every_model() {
                 gpu,
                 mesh,
                 *camera,
-                Look::Clay,
+                Look::Normals,
                 false,
                 SMALL_TILE,
             ));

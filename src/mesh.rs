@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::VecDeque,
     f32::consts::{FRAC_PI_2, FRAC_PI_4},
     fmt,
@@ -201,11 +202,24 @@ pub struct EdgeTurn {
     after: [[u32; 3]; 2],
 }
 
+/// A vertex merged into a neighbor, which removes the thin triangles between the two. The vertex
+/// stays in the list without any faces, so that no other vertex gets a new number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VertexMerge {
+    pub kept: u32,
+    pub removed: u32,
+    /// The faces at both vertices and their corners, in the order in which they were removed.
+    faces: SmallVec<[(u32, [u32; 3]); 2]>,
+    /// The other faces of the removed vertex, which belong to the kept one now.
+    moved: SmallVec<[u32; 8]>,
+}
+
 /// One change of the triangles during a stroke. A list of them can be taken back from the end.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TopologyEdit {
     Split(EdgeSplit),
     Turn(EdgeTurn),
+    Merge(VertexMerge),
 }
 
 impl TopologyEdit {
@@ -213,6 +227,7 @@ impl TopologyEdit {
     pub fn corners(&self) -> SmallVec<[u32; 4]> {
         match self {
             Self::Split(split) => SmallVec::from_slice(&[split.a, split.b, split.vertex]),
+            Self::Merge(merge) => SmallVec::from_slice(&[merge.kept, merge.removed]),
             Self::Turn(turn) => {
                 let [[a, b, c], other] = turn.before;
                 let mut corners = SmallVec::from_slice(&[a, b, c]);
@@ -279,6 +294,8 @@ pub struct MeshTopology {
     edge_indices: HashMap<EdgeKey, u32>,
     pub boundary_vertices: Vec<bool>,
     pub non_manifold_vertices: Vec<bool>,
+    /// The number of vertices without faces, which merges leave behind.
+    unused_vertices: usize,
     pub bvh: MeshBvh,
     pub(crate) changes: TopologyChanges,
     refresh: RefreshScratch,
@@ -297,6 +314,10 @@ impl MeshTopology {
             .iter()
             .filter(|faces| faces.len() > 2)
             .count()
+    }
+
+    pub fn is_unused(&self, vertex: u32) -> bool {
+        self.vertex_triangles[vertex as usize].is_empty()
     }
 
     /// The faces at the edge between two vertices, or none if they are not connected.
@@ -410,6 +431,7 @@ impl MeshTopology {
         for vertex in 0..positions.len() {
             let incident = &topology.vertex_triangles[vertex];
             if incident.is_empty() {
+                topology.unused_vertices += 1;
                 continue;
             }
             let mut boundary_degree = 0;
@@ -1044,6 +1066,10 @@ impl Mesh {
             TopologyEdit::Turn(turn) => {
                 self.exchange_corners(turn.faces, turn.before, turn.after);
             }
+            TopologyEdit::Merge(merge) => {
+                let repeated = self.merge_vertices(merge.kept, merge.removed);
+                debug_assert_eq!(repeated.faces, merge.faces);
+            }
         }
     }
 
@@ -1054,7 +1080,258 @@ impl Mesh {
             TopologyEdit::Turn(turn) => {
                 self.exchange_corners(turn.faces, turn.after, turn.before);
             }
+            TopologyEdit::Merge(merge) => self.revert_merge(merge),
         }
+    }
+
+    /// Merges vertices that are much closer to each other than `target` where the triangles are
+    /// far too thin, starting with `faces`. Brushes would turn such triangles into ripples.
+    ///
+    /// The surface moves by a small fraction of `target` at most. Well-shaped triangles stay, no
+    /// matter how small they are, because they can hold details. Returns the vertices whose faces
+    /// have changed, including the removed ones.
+    pub(crate) fn merge_thin_faces(
+        &mut self,
+        mut faces: Vec<u32>,
+        target: f32,
+        edits: &mut Vec<TopologyEdit>,
+    ) -> Vec<u32> {
+        // The numbers of faces change on the way, so only vertices can wait in a list.
+        faces.retain(|&face| self.thin_edge(face, target).is_some());
+        let mut waiting = faces
+            .iter()
+            .flat_map(|&face| self.triangles[face as usize])
+            .collect::<Vec<_>>();
+        waiting.sort_unstable();
+        waiting.dedup();
+        let mut changed = Vec::new();
+        while let Some(vertex) = waiting.pop() {
+            let merge = self.topology.vertex_triangles[vertex as usize]
+                .iter()
+                .filter_map(|&face| self.thin_edge(face, target))
+                .flat_map(|(a, b)| [(a, b), (b, a)])
+                .filter_map(|(kept, removed)| {
+                    let error = self.merge_error(kept, removed, target)?;
+                    Some((error, kept, removed))
+                })
+                .min_by(|left, right| left.0.total_cmp(&right.0));
+            if let Some((_, kept, removed)) = merge {
+                let merge = self.merge_vertices(kept, removed);
+                waiting.extend([kept, vertex]);
+                changed.extend([kept, removed]);
+                edits.push(TopologyEdit::Merge(merge));
+            }
+        }
+        changed
+    }
+
+    /// The shortest edge of a face if the face is far too thin and the edge far too short.
+    fn thin_edge(&self, face: u32, target: f32) -> Option<(u32, u32)> {
+        const THIN: f32 = 0.35;
+        const SHORT: f32 = 0.35;
+
+        let triangle = self.triangles[face as usize];
+        if self.face_quality(triangle) >= THIN {
+            return None;
+        }
+        let length = |&(a, b): &(u32, u32)| {
+            self.positions[a as usize].distance_squared(self.positions[b as usize])
+        };
+        triangle_edges(triangle)
+            .into_iter()
+            .min_by(|left, right| length(left).total_cmp(&length(right)))
+            .filter(|edge| length(edge) < (target * SHORT).powi(2))
+    }
+
+    /// How far the merge of two neighbors would move the surface, or nothing if that would be
+    /// visible or leave a hole, a fold, or faces on top of each other.
+    fn merge_error(&self, kept: u32, removed: u32, target: f32) -> Option<f32> {
+        /// How far the surface may move, as a fraction of the wanted edge length.
+        const TOLERANCE: f32 = 0.05;
+
+        let topology = &self.topology;
+        if topology.boundary_vertices[removed as usize]
+            || topology.non_manifold_vertices[removed as usize]
+            || topology.non_manifold_vertices[kept as usize]
+        {
+            return None;
+        }
+        let &[first, second] = topology.faces_at_edge(kept, removed) else {
+            return None;
+        };
+        let others = &topology.vertex_neighbors[removed as usize];
+        let shared = others
+            .iter()
+            .filter(|vertex| topology.vertex_neighbors[kept as usize].contains(vertex));
+        let opposite = [first, second].map(|face| {
+            self.triangles[face as usize]
+                .into_iter()
+                .find(|&corner| corner != kept && corner != removed)
+        });
+        if shared.count() != 2
+            || opposite[0] == opposite[1]
+            || opposite
+                .iter()
+                .flatten()
+                .any(|&corner| topology.vertex_neighbors[corner as usize].len() < 4)
+        {
+            return None;
+        }
+
+        let position = |vertex: u32| self.positions[vertex as usize];
+        let (from, to) = (position(removed), position(kept));
+        let limit = target * target;
+        let becomes_long = others.iter().any(|&other| {
+            let length = position(other).distance_squared(to);
+            length > limit && length > position(other).distance_squared(from) * 1.1
+        });
+        if becomes_long {
+            return None;
+        }
+        let normal = self.vertex_normal(removed);
+        let mut distance = f32::INFINITY;
+        for &face in &topology.vertex_triangles[removed as usize] {
+            if face == first || face == second {
+                continue;
+            }
+            let triangle = self.triangles[face as usize];
+            let before = triangle.map(position);
+            let after =
+                triangle.map(|corner| position(if corner == removed { kept } else { corner }));
+            let [old, new] =
+                [before, after].map(|[a, b, c]| (b - a).cross(c - a).normalize_or_zero());
+            // The direction of a very thin face says nothing about the surface.
+            let turns = triangle_quality(before) > 0.05 && old.dot(new) < 0.9;
+            if turns || new.dot(normal) < 0.2 || !positions_form_valid_triangle(after) {
+                return None;
+            }
+            let (closest, _) = closest_point_on_triangle(from, after);
+            distance = distance.min(closest.distance(from));
+        }
+        (distance <= target * TOLERANCE).then_some(distance)
+    }
+
+    /// Merges a vertex into a neighbor. Their common faces disappear.
+    fn merge_vertices(&mut self, kept: u32, removed: u32) -> VertexMerge {
+        let mut faces = self
+            .topology
+            .faces_at_edge(kept, removed)
+            .iter()
+            .map(|&face| (face, self.triangles[face as usize]))
+            .collect::<SmallVec<[_; 2]>>();
+        faces.sort_unstable_by_key(|&(face, _)| Reverse(face));
+        for &(face, _) in &faces {
+            self.remove_face(face);
+        }
+        let moved = self.topology.vertex_triangles[removed as usize].clone();
+        for &face in &moved {
+            self.replace_corner(face, removed, kept);
+        }
+        self.normals[removed as usize] = Vec3::ZERO;
+        self.topology.unused_vertices += 1;
+        VertexMerge {
+            kept,
+            removed,
+            faces,
+            moved,
+        }
+    }
+
+    fn revert_merge(&mut self, merge: &VertexMerge) {
+        for &face in &merge.moved {
+            self.replace_corner(face, merge.kept, merge.removed);
+        }
+        for &(face, corners) in merge.faces.iter().rev() {
+            self.insert_face(face, corners, merge.removed);
+        }
+        self.topology.unused_vertices -= 1;
+    }
+
+    /// Removes a face. The last one gets its number.
+    fn remove_face(&mut self, face: u32) {
+        self.detach_face(face);
+        self.topology.bvh.remove_face(face);
+        self.triangles.swap_remove(face as usize);
+        let last = self.triangles.len() as u32;
+        if face != last {
+            self.renumber_face(last, face);
+        }
+    }
+
+    /// Takes back the removal of a face. `beside` is a corner that still has another face.
+    fn insert_face(&mut self, face: u32, corners: [u32; 3], beside: u32) {
+        let last = self.triangles.len() as u32;
+        if face == last {
+            self.triangles.push(corners);
+        } else {
+            self.triangles.push(self.triangles[face as usize]);
+            self.triangles[face as usize] = corners;
+            self.renumber_face(face, last);
+        }
+        let beside = self.topology.vertex_triangles[beside as usize][0];
+        self.topology.bvh.insert_face(face, beside);
+        self.attach_face(face);
+    }
+
+    /// Changes the number of a face everywhere except in `triangles`, where it is up to date.
+    fn renumber_face(&mut self, from: u32, to: u32) {
+        let triangle = self.triangles[to as usize];
+        for vertex in triangle {
+            replace_item(
+                &mut self.topology.vertex_triangles[vertex as usize],
+                from,
+                to,
+            );
+        }
+        for (a, b) in triangle_edges(triangle) {
+            self.topology.replace_edge_face(edge_key(a, b), from, to);
+        }
+        self.topology.changes.faces.push(to);
+    }
+
+    fn replace_corner(&mut self, face: u32, from: u32, to: u32) {
+        self.detach_face(face);
+        self.triangles[face as usize] =
+            self.triangles[face as usize].map(|corner| if corner == from { to } else { corner });
+        self.attach_face(face);
+    }
+
+    /// Removes a face from its vertices and edges, and the edges that have no other face.
+    fn detach_face(&mut self, face: u32) {
+        let triangle = self.triangles[face as usize];
+        let topology = &mut self.topology;
+        for vertex in triangle {
+            topology.vertex_triangles[vertex as usize].retain(|item| *item != face);
+        }
+        for (a, b) in triangle_edges(triangle) {
+            let key = edge_key(a, b);
+            let faces = &mut topology.edge_faces[topology.edge_indices[&key] as usize];
+            faces.retain(|item| *item != face);
+            if faces.is_empty() {
+                topology.remove_edge(key);
+                topology.vertex_neighbors[a as usize].retain(|vertex| *vertex != b);
+                topology.vertex_neighbors[b as usize].retain(|vertex| *vertex != a);
+            }
+        }
+    }
+
+    fn attach_face(&mut self, face: u32) {
+        let triangle = self.triangles[face as usize];
+        let topology = &mut self.topology;
+        for vertex in triangle {
+            topology.vertex_triangles[vertex as usize].push(face);
+        }
+        for (a, b) in triangle_edges(triangle) {
+            let key = edge_key(a, b);
+            if let Some(&edge) = topology.edge_indices.get(&key) {
+                topology.edge_faces[edge as usize].push(face);
+            } else {
+                topology.push_edge(key, SmallVec::from_slice(&[face]));
+                topology.vertex_neighbors[a as usize].push(b);
+                topology.vertex_neighbors[b as usize].push(a);
+            }
+        }
+        topology.changes.faces.push(face);
     }
 
     /// Takes back the latest split that is still in the mesh. The caller refreshes the normals and
@@ -1175,12 +1452,19 @@ impl Mesh {
             .expect("a triangle has three edges")
     }
 
+    pub fn vertex_count(&self) -> usize {
+        self.positions.len() - self.topology.unused_vertices
+    }
+
+    /// The position of a vertex, unless it is missing, unusable, or without faces.
+    pub fn used_position(&self, vertex: u32) -> Option<Vec3> {
+        let position = *self.positions.get(vertex as usize)?;
+        (position.is_finite() && !self.topology.is_unused(vertex)).then_some(position)
+    }
+
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
-        let mut positions = self
-            .positions
-            .iter()
-            .copied()
-            .filter(|position| position.is_finite());
+        let mut positions =
+            (0..self.positions.len() as u32).filter_map(|vertex| self.used_position(vertex));
         let first = positions.next()?;
         let mut min = first;
         let mut max = first;
@@ -1441,6 +1725,39 @@ impl MeshBvh {
         let split_node = &mut self.nodes[node as usize];
         split_node.leaf = u32::MAX;
         [split_node.left, split_node.right] = children;
+    }
+
+    /// Removes a triangle. The last one gets its number.
+    fn remove_face(&mut self, face: u32) {
+        let last = self.triangle_leaves.len() as u32 - 1;
+        let node = self.triangle_leaves.swap_remove(face as usize);
+        self.leaf_faces[self.nodes[node as usize].leaf as usize].retain(|&item| item != face);
+        if face != last {
+            self.renumber_in_leaf(face, last, face);
+        }
+    }
+
+    /// Takes back the removal of a triangle. It joins the leaf of the triangle `beside`, whose
+    /// bounds the caller refreshes.
+    fn insert_face(&mut self, face: u32, beside: u32) {
+        let last = self.triangle_leaves.len() as u32;
+        self.triangle_leaves.push(u32::MAX);
+        if face != last {
+            self.triangle_leaves[last as usize] = self.triangle_leaves[face as usize];
+            self.renumber_in_leaf(last, face, last);
+        }
+        let node = self.triangle_leaves[beside as usize];
+        self.triangle_leaves[face as usize] = node;
+        self.leaf_faces[self.nodes[node as usize].leaf as usize].push(face);
+    }
+
+    /// Changes the number of a triangle in the leaf that `triangle_leaves[index]` names.
+    fn renumber_in_leaf(&mut self, index: u32, from: u32, to: u32) {
+        let node = self.triangle_leaves[index as usize];
+        let faces = &mut self.leaf_faces[self.nodes[node as usize].leaf as usize];
+        if let Some(item) = faces.iter_mut().find(|item| **item == from) {
+            *item = to;
+        }
     }
 
     /// Removes the last triangle. Its leaf may stay behind empty.
@@ -2251,8 +2568,12 @@ pub(crate) mod tests {
     #[test]
     fn bounds_and_center_preserve_coordinates() {
         let mesh = Mesh::new(
-            vec![Vec3::new(-2.0, 3.0, 4.0), Vec3::new(6.0, 7.0, 8.0)],
-            vec![],
+            vec![
+                Vec3::new(-2.0, 3.0, 4.0),
+                Vec3::new(6.0, 7.0, 8.0),
+                Vec3::new(0.0, 7.0, 5.0),
+            ],
+            vec![[0, 1, 2]],
         )
         .unwrap();
         assert_eq!(
@@ -2550,6 +2871,7 @@ pub(crate) mod tests {
         );
         assert_eq!(local.boundary_vertices, fresh.boundary_vertices);
         assert_eq!(local.non_manifold_vertices, fresh.non_manifold_vertices);
+        assert_eq!(local.unused_vertices, fresh.unused_vertices);
         assert_eq!(local.edges.len(), fresh.edges.len());
         assert_eq!(local.edges.len(), local.edge_indices.len());
         for (edge, &(a, b)) in local.edges.iter().enumerate() {
@@ -2574,6 +2896,88 @@ pub(crate) mod tests {
                 node = parent;
             }
         }
+    }
+
+    /// A rounded edge as CAD programs export it: long strips, every second one hardly wide.
+    pub(crate) fn rounded_edge() -> Mesh {
+        let mut profile = Vec::new();
+        for step in 0..=12 {
+            let angle = step as f32 / 12.0 * std::f32::consts::FRAC_PI_2;
+            let point = glam::Vec2::new(angle.cos(), angle.sin());
+            profile.extend([
+                point,
+                point + glam::Vec2::new(-angle.sin(), angle.cos()) * 0.001,
+            ]);
+        }
+        let mut soup = TriangleSoupBuilder::default();
+        for pair in profile.windows(2) {
+            let at = |point: glam::Vec2, z: f32| point.extend(z);
+            let [a, b] = [pair[0], pair[1]];
+            soup.push_triangle([at(a, 0.0), at(b, 0.0), at(b, 9.0)]);
+            soup.push_triangle([at(a, 0.0), at(b, 9.0), at(a, 9.0)]);
+        }
+        soup.finish().unwrap().0
+    }
+
+    #[test]
+    fn needle_thin_faces_are_merged_and_can_be_taken_back() {
+        let mut mesh = rounded_edge();
+        let center = Vec3::new(0.7, 0.7, 4.5);
+        let _ = refine(&mut mesh, center, 1.5, 0.12);
+        let original = mesh.clone();
+        let thin = |mesh: &Mesh| {
+            let near = |face: &&[u32; 3]| {
+                let inside = |&v: &u32| mesh.positions[v as usize].distance(center) < 1.2;
+                face.iter().all(inside)
+            };
+            let faces = mesh.triangles.iter().filter(near);
+            faces.filter(|&&face| mesh.face_quality(face) < 0.1).count()
+        };
+        let mut edits = Vec::new();
+        let faces = (0..mesh.triangles.len() as u32).collect();
+        let changed = mesh.merge_thin_faces(faces, 0.12, &mut edits);
+        mesh.update_deformed_vertices(&changed);
+        assert!(
+            thin(&mesh) * 20 < thin(&original),
+            "{} {}",
+            thin(&mesh),
+            thin(&original)
+        );
+        assert_eq!(
+            mesh.topology.boundary_edge_count(),
+            original.topology.boundary_edge_count()
+        );
+        assert_eq!(mesh.topology.non_manifold_edge_count(), 0);
+        assert_consistent(&mesh);
+        for position in &original.positions {
+            let closest = mesh.closest_surface_point(*position).unwrap();
+            assert!(closest.point.distance(*position) < 0.12 * 0.2);
+        }
+        let unused = mesh.positions.len() - mesh.vertex_count();
+        assert_eq!(unused, edits.len());
+        // What a merge leaves behind does not count for the size of the model.
+        let stray = changed.into_iter().find(|&v| mesh.topology.is_unused(v));
+        let stray = stray.unwrap() as usize;
+        let mut moved = mesh.clone();
+        moved.positions[stray] = Vec3::splat(1000.0);
+        assert_eq!(moved.bounds(), mesh.bounds());
+        let merged = mesh.triangles.clone();
+        let corners = |edits: &[TopologyEdit]| {
+            let corners = edits.iter().flat_map(TopologyEdit::corners);
+            corners.collect::<Vec<_>>()
+        };
+        for edit in edits.iter().rev() {
+            mesh.revert_edit(edit);
+        }
+        mesh.update_deformed_vertices(&corners(&edits));
+        assert_eq!(mesh.triangles, original.triangles);
+        assert_consistent(&mesh);
+        for edit in &edits {
+            mesh.apply_edit(edit);
+        }
+        mesh.update_deformed_vertices(&corners(&edits));
+        assert_eq!(mesh.triangles, merged);
+        assert_consistent(&mesh);
     }
 
     #[test]

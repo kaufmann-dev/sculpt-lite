@@ -64,7 +64,7 @@ impl LocalEdit {
             .iter()
             .filter_map(|edit| match edit {
                 TopologyEdit::Split(split) => Some(mesh.positions[split.vertex as usize]),
-                TopologyEdit::Turn(_) => None,
+                TopologyEdit::Turn(_) | TopologyEdit::Merge(_) => None,
             })
             .collect();
         self.topology = topology;

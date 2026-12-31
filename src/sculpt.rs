@@ -38,6 +38,9 @@ const MAX_ADDED_FACES: usize = 16_000;
 /// Faces that meet at a smaller angle than this form a smooth surface.
 const SMOOTH_COSINE: f32 = 0.85;
 
+/// How often values are averaged with their neighbors to turn a step into a slope.
+const SPREAD: usize = 6;
+
 const COARSE_WARNING: &str = "The triangles are too coarse for this brush; use a larger brush, add detail under the brush, or voxel-remesh the mesh";
 const FACE_LIMIT_WARNING: &str =
     "The mesh has 8 million triangles, so brushes no longer add detail";
@@ -841,6 +844,9 @@ impl SculptEngine {
         settings: &BrushSettings,
         sample: BrushSample,
     ) -> Samples {
+        /// After so many rounds of changes, the brush takes the triangles as they are.
+        const ROUNDS: usize = 8;
+
         let face_limit = face_limit(mesh);
         let stroke = self.active.as_ref().expect("the stroke is active");
         let mut samples = Samples::from_slice(&[sample]);
@@ -856,7 +862,8 @@ impl SculptEngine {
             f32::INFINITY
         };
         let radius = settings.radius;
-        // Splitting on one side can add vertices to the other one, so both start again.
+        // Changes on one side can reach the other one, so both start again. Splitting long strips
+        // brings vertices close to each other, and merging these leaves fewer strips to split.
         for round in 0.. {
             let mut changed = false;
             for (side, sample) in samples.iter_mut().enumerate() {
@@ -872,7 +879,7 @@ impl SculptEngine {
                     &mut self.visited,
                     &mut self.passes[side].vertices,
                 );
-                if coarse_faces.is_empty() || round == 4 {
+                if !add_detail || round == ROUNDS {
                     continue;
                 }
                 let center = sample.center;
@@ -881,11 +888,14 @@ impl SculptEngine {
                     |mesh, face| mesh.face_touches_sphere(face, center, radius),
                     detail,
                     &mut coarse_faces,
-                    face_limit,
+                    face_limit.min(mesh.triangles.len() + MAX_ADDED_FACES / 4),
                     &mut splits,
                 );
                 changed |= !splits.is_empty();
+                let mut near = self.passes[side].vertices.clone();
+                near.extend(splits.iter().map(|split| split.vertex));
                 self.adopt_splits(mesh, splits);
+                changed |= self.merge_thin_faces(mesh, &near, detail);
             }
             if !changed {
                 break;
@@ -912,6 +922,17 @@ impl SculptEngine {
             }
         }
         samples
+    }
+
+    /// Merges vertices that are too close to each other for the brush, and returns whether it did.
+    fn merge_thin_faces(&mut self, mesh: &mut Mesh, vertices: &[u32], detail: f32) -> bool {
+        let faces = mesh.faces_around(vertices);
+        let stroke = self.active.as_mut().expect("the stroke is active");
+        let changed = mesh.merge_thin_faces(faces, detail, &mut stroke.topology);
+        self.updated_vertices
+            .extend(mesh.update_deformed_vertices(&changed));
+        self.updated_vertices.extend(&changed);
+        !changed.is_empty()
     }
 
     /// Improves the triangles that the brush has squeezed or stretched, without changing the shape.
@@ -1047,7 +1068,7 @@ impl SculptEngine {
                 })
                 .collect::<Vec<_>>();
             if facing.iter().any(|&facing| facing < 1.0) {
-                let facing = spread_out(mesh, vertices, &self.pass_slots, facing);
+                let facing = spread_out(mesh, vertices, &self.pass_slots, SPREAD, facing);
                 for (local, facing) in locals.iter_mut().zip(facing) {
                     local.influence *= facing;
                 }
@@ -1129,7 +1150,9 @@ impl SculptEngine {
                     .assign(vertices.iter().copied(), mesh.positions.len());
                 // The normals of single vertices would turn every small bump into a big one.
                 let normals = locals.iter().map(|local| local.normal).collect();
-                spread_out(mesh, vertices, &self.pass_slots, normals)
+                // Inwards, the sides of a sharp edge need more room to give way to each other.
+                let passes = if inverted { SPREAD * 5 } else { SPREAD };
+                spread_out(mesh, vertices, &self.pass_slots, passes, normals)
                     .into_iter()
                     .zip(locals)
                     .map(|(normal, local)| {
@@ -1736,13 +1759,17 @@ fn distance_across([a, b, c]: [Vec3; 3], [from_a, from_b]: [f32; 2]) -> f32 {
 }
 
 /// Averages a value with the neighbors a few times, which turns a step into a slope.
-fn spread_out<T>(mesh: &Mesh, vertices: &[u32], slots: &Slots, mut values: Vec<T>) -> Vec<T>
+fn spread_out<T>(
+    mesh: &Mesh,
+    vertices: &[u32],
+    slots: &Slots,
+    passes: usize,
+    mut values: Vec<T>,
+) -> Vec<T>
 where
     T: Copy + Send + Sync + Add<Output = T> + Div<f32, Output = T> + Sum,
 {
-    const PASSES: usize = 6;
-
-    for _ in 0..PASSES {
+    for _ in 0..passes {
         values = map_items(vertices.len(), |index| {
             let own = values[index];
             let neighbors = &mesh.topology.vertex_neighbors[vertices[index] as usize];
@@ -1962,6 +1989,7 @@ mod tests {
         history::{History, HistoryAction, HistoryEntry, MeshSnapshot},
         voxel_remesh::{VoxelRemeshSettings, voxel_remesh},
     };
+    use glam::Vec3Swizzles;
     use std::{sync::Arc, time::Instant};
 
     /// A square in the XY plane around the origin.
@@ -2473,6 +2501,54 @@ mod tests {
                 assert_eq!(mesh.positions, fin.positions, "{name}");
                 assert_eq!(mesh.triangles, fin.triangles, "{name}");
                 assert_eq!(mesh.mask, fin.mask, "{name}");
+            }
+        }
+    }
+
+    /// Rounded edges of CAD files came out rippled, because their strips are far thinner than what a
+    /// brush can move evenly.
+    #[test]
+    fn no_tool_ripples_the_thin_strips_of_a_rounded_edge() {
+        let mut strips = crate::mesh::tests::rounded_edge();
+        // The brush comes from above.
+        strips.positions.iter_mut().for_each(|p| *p = p.zxy());
+        strips.rebuild();
+        let line = [Vec3::new(3.5, 0.7, 0.0), Vec3::new(5.5, 0.7, 0.0)];
+        for tool in SculptTool::ALL {
+            if matches!(tool, SculptTool::Grab | SculptTool::Mask) {
+                continue;
+            }
+            for invert in [false, true] {
+                let mut mesh = strips.clone();
+                let mut settings = settings(tool, 0.4);
+                settings.invert = invert;
+                let edit = stroke(&mut mesh, tool, &settings, line).edit;
+                let name = format!("{tool}, inverted: {invert}");
+                assert_ne!(mesh.positions, strips.positions, "{name}");
+                crate::mesh::tests::assert_consistent(&mesh);
+                assert!(
+                    mesh.triangles.len() < 40_000,
+                    "{name} {}",
+                    mesh.triangles.len()
+                );
+                // Ripples turn neighboring faces against each other.
+                let normal = |face: u32| {
+                    let corners = mesh.triangles[face as usize];
+                    let [a, b, c] = corners.map(|vertex| mesh.positions[vertex as usize]);
+                    (b - a).cross(c - a).normalize_or_zero()
+                };
+                let bent = mesh.topology.edge_faces.iter().filter(|faces| {
+                    faces.len() == 2 && normal(faces[0]).dot(normal(faces[1])) < 0.5
+                });
+                let bent = bent.count();
+                assert!(
+                    bent * 500 < mesh.triangles.len(),
+                    "{name} {bent} of {}",
+                    mesh.triangles.len()
+                );
+                let _ = edit.apply_before(&mut mesh);
+                assert_eq!(mesh.positions, strips.positions, "{name}");
+                assert_eq!(mesh.triangles, strips.triangles, "{name}");
             }
         }
     }

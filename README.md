@@ -109,7 +109,8 @@ The bar at the bottom right of the viewport switches how the model is colored an
 Every brush keeps its own strength, hardness, and stroke mode. Radius, invert, and symmetry apply to all of them.
 
 **Add detail under the brush** splits triangles that are too coarse for the brush, so that small brushes work on large flat
-triangles as well. This does not change the shape by itself, and the rest of the mesh stays as it is.
+triangles as well. It also merges needle-thin triangles, which would ripple. Neither visibly changes the shape by itself, and
+the rest of the mesh stays as it is.
 
 Press `A` to cycle the stroke mode: **Capped** (stop at the peak of the brush, only for Draw, Clay, Crease, Inflate, and Mask),
 **Accumulate** (build up with every pass), or **Airbrush** (also build up while held still).

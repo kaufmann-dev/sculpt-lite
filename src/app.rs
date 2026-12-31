@@ -523,26 +523,26 @@ struct MeshBounds {
 
 impl MeshBounds {
     fn from_mesh(mesh: &Mesh) -> Option<Self> {
-        Self::from_positions(&mesh.positions)
+        let vertices = 0..mesh.positions.len() as u32;
+        Self::from_vertices(vertices.filter_map(|v| Some((v, mesh.used_position(v)?))))
     }
 
     fn from_positions(positions: &[Vec3]) -> Option<Self> {
-        let (&first, positions) = positions.split_first()?;
-        if !first.is_finite() {
-            return None;
-        }
+        let vertices = (0..).zip(positions.iter().copied());
+        Self::from_vertices(vertices.filter(|(_, position)| position.is_finite()))
+    }
+
+    fn from_vertices(mut vertices: impl Iterator<Item = (u32, Vec3)>) -> Option<Self> {
+        let (vertex, position) = vertices.next()?;
         let mut bounds = Self {
-            minimum: first,
-            maximum: first,
-            minimum_vertices: [0; 3],
-            maximum_vertices: [0; 3],
+            minimum: position,
+            maximum: position,
+            minimum_vertices: [vertex; 3],
+            maximum_vertices: [vertex; 3],
             exact: true,
         };
-        for (index, &position) in positions.iter().enumerate() {
-            if !position.is_finite() {
-                continue;
-            }
-            bounds.include(index as u32 + 1, position);
+        for (vertex, position) in vertices {
+            bounds.include(vertex, position);
         }
         Some(bounds)
     }
@@ -570,13 +570,10 @@ impl MeshBounds {
             self.exact = false;
         }
         let invalidated = changed_vertices.iter().any(|&vertex| {
-            let Some(&position) = mesh.positions.get(vertex as usize) else {
+            let Some(position) = mesh.used_position(vertex) else {
                 return self.minimum_vertices.contains(&vertex)
                     || self.maximum_vertices.contains(&vertex);
             };
-            if !position.is_finite() {
-                return true;
-            }
             (0..3).any(|axis| {
                 (self.minimum_vertices[axis] == vertex && position[axis] > self.minimum[axis])
                     || (self.maximum_vertices[axis] == vertex
@@ -587,9 +584,7 @@ impl MeshBounds {
             self.exact = false;
         }
         for &vertex in changed_vertices {
-            if let Some(&position) = mesh.positions.get(vertex as usize)
-                && position.is_finite()
-            {
+            if let Some(position) = mesh.used_position(vertex) {
                 self.include(vertex, position);
             }
         }
@@ -2577,7 +2572,7 @@ ui::field_label(ui, &label);
                                     if let Some(mesh) = &document.mesh {
                                         ui::readout(ui, &format!(
                                             "{} vertices",
-                                            grouped(mesh.positions.len())
+                                            grouped(mesh.vertex_count())
                                         ));
                                         ui::readout(ui, &format!(
                                             "{} faces",
