@@ -327,6 +327,18 @@ struct StrokeState {
     density_checked: bool,
     warning: Option<&'static str>,
     grab: Option<GrabState>,
+    waiting: Option<WaitingDabs>,
+}
+
+/// The steps that are left on the way to a sample that was far from the one before.
+#[derive(Clone, Copy, Debug)]
+struct WaitingDabs {
+    tool: SculptTool,
+    settings: BrushSettings,
+    start: Vec3,
+    sample: BrushSample,
+    next: u32,
+    count: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -445,6 +457,8 @@ pub struct SculptEngine {
     visited: Marks,
     /// Vertices whose first position or mask the stroke has saved.
     saved: Marks,
+    /// Vertices where the surface was folded before the stroke.
+    flawed: Marks,
     /// The strongest influence of a capped stroke so far.
     covered: Marks,
     coverage: Vec<f32>,
@@ -479,6 +493,7 @@ impl SculptEngine {
             &mut self.grab_slots.marks,
             &mut self.visited,
             &mut self.saved,
+            &mut self.flawed,
             &mut self.covered,
         ] {
             marks.grow(len);
@@ -494,6 +509,7 @@ impl SculptEngine {
             .symmetry_center
             .get_or_insert_with(|| mesh.center().unwrap_or(Vec3::ZERO));
         self.saved.reset(mesh.positions.len());
+        self.flawed.reset(mesh.positions.len());
         self.active = Some(StrokeState {
             symmetry_center,
             first_added_vertex: mesh.positions.len() as u32,
@@ -506,6 +522,7 @@ impl SculptEngine {
             density_checked: false,
             warning: None,
             grab: None,
+            waiting: None,
         });
         self.clear_step_outputs();
     }
@@ -520,7 +537,7 @@ impl SculptEngine {
         if self.active.is_none() || !sample.is_usable(settings) {
             return false;
         }
-        let samples = self.gather(mesh, SculptTool::Grab, settings, sample, face_limit(mesh));
+        let samples = self.gather(mesh, SculptTool::Grab, settings, sample);
         let mut vertices = Vec::<GrabVertex>::new();
         self.grab_slots
             .assign(std::iter::empty(), mesh.positions.len());
@@ -637,11 +654,8 @@ impl SculptEngine {
         std::mem::take(&mut self.sample_committed)
     }
 
-    /// Applies one brush sample and returns whether it changed the mesh.
-    ///
-    /// The samples of a stroke are evenly spaced on the screen. On a surface that is seen from the
-    /// side they lie far apart, so further dabs fill the gaps. The more vertices the brush covers,
-    /// the fewer dabs that are, because a large brush would stall otherwise.
+    /// Applies a sample of the pointer. If it is far from the last one, only the first step toward
+    /// it is taken, and `apply_waiting_dab` takes the others, so that the window can draw meanwhile.
     pub fn apply_sample(
         &mut self,
         mesh: &mut Mesh,
@@ -650,47 +664,84 @@ impl SculptEngine {
         sample: BrushSample,
         dab_kind: DabKind,
     ) -> bool {
-        const MAX_DABS: usize = 10;
-        const MAX_MOVED_VERTICES: usize = 60_000;
-
         self.clear_step_outputs();
-        // All dabs of a sample share the limit, or a wide gap would stall the stroke.
-        let face_limit = face_limit(mesh);
-        let Some(stroke) = self.active.as_ref() else {
+        let Some(stroke) = self.active.as_mut() else {
             return false;
         };
-        let Some(start) = stroke.guides[0].previous_center.filter(|_| {
+        stroke.waiting = None;
+        let start = stroke.guides[0].previous_center.filter(|_| {
             dab_kind == DabKind::Spatial && sample.is_usable(settings) && tool != SculptTool::Grab
-        }) else {
-            return self.apply_dab(mesh, tool, settings, sample, dab_kind, face_limit);
-        };
-        let gap = start.distance(sample.center) / settings.radius;
-        let covered = self.passes[0].vertices.len().max(1);
-        let max_dabs = (MAX_MOVED_VERTICES / covered).clamp(1, MAX_DABS);
-        let dabs = (gap / (sample.spacing * 1.5))
-            .ceil()
-            .clamp(1.0, max_dabs as f32);
-        if dabs == 1.0 || gap >= 1.0 {
-            return self.apply_dab(mesh, tool, settings, sample, dab_kind, face_limit);
+        });
+        if let Some(start) = start {
+            let gap = start.distance(sample.center) / settings.radius;
+            let dabs = (gap / (sample.spacing * 1.5)).ceil().max(1.0);
+            if dabs > 1.0 && gap < 1.0 {
+                stroke.waiting = Some(WaitingDabs {
+                    tool,
+                    settings: *settings,
+                    start,
+                    sample: BrushSample {
+                        spacing: gap / dabs,
+                        ..sample
+                    },
+                    next: 1,
+                    count: dabs as u32,
+                });
+                return self.apply_waiting_dab(mesh);
+            }
         }
-        let mut updated_vertices = Vec::new();
-        for step in 1..=dabs as u32 {
-            let on_line = start.lerp(sample.center, step as f32 / dabs);
-            let Some(closest) = mesh.closest_surface_point(on_line) else {
-                continue;
-            };
+        self.apply_dab(mesh, tool, settings, sample, dab_kind)
+    }
+
+    /// The tool of the steps that are left of the last sample.
+    #[must_use]
+    pub fn waiting_tool(&self) -> Option<SculptTool> {
+        Some(self.active.as_ref()?.waiting.as_ref()?.tool)
+    }
+
+    /// Takes the next step toward the last sample.
+    pub fn apply_waiting_dab(&mut self, mesh: &mut Mesh) -> bool {
+        self.clear_step_outputs();
+        let Some(stroke) = self.active.as_mut() else {
+            return false;
+        };
+        let Some(mut waiting) = stroke.waiting.take() else {
+            return false;
+        };
+        let progress = waiting.next as f32 / waiting.count as f32;
+        let on_line = waiting.start.lerp(waiting.sample.center, progress);
+        let WaitingDabs {
+            tool,
+            settings,
+            sample,
+            ..
+        } = waiting;
+        waiting.next += 1;
+        if waiting.next <= waiting.count {
+            stroke.waiting = Some(waiting);
+        }
+        mesh.closest_surface_point(on_line).is_some_and(|closest| {
             let dab = BrushSample {
                 center: closest.point,
                 seed_triangle: closest.triangle,
-                spacing: gap / dabs,
                 ..sample
             };
-            self.apply_dab(mesh, tool, settings, dab, dab_kind, face_limit);
-            updated_vertices.append(&mut self.updated_vertices);
+            self.apply_dab(mesh, tool, &settings, dab, DabKind::Spatial)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_whole_sample(
+        &mut self,
+        mesh: &mut Mesh,
+        tool: SculptTool,
+        settings: &BrushSettings,
+        sample: BrushSample,
+    ) {
+        self.apply_sample(mesh, tool, settings, sample, DabKind::Spatial);
+        while self.waiting_tool().is_some() {
+            self.apply_waiting_dab(mesh);
         }
-        self.updated_vertices = updated_vertices;
-        self.sample_committed = !self.updated_vertices.is_empty();
-        self.sample_committed
     }
 
     fn apply_dab(
@@ -700,13 +751,12 @@ impl SculptEngine {
         settings: &BrushSettings,
         sample: BrushSample,
         dab_kind: DabKind,
-        face_limit: usize,
     ) -> bool {
         self.clear_step_outputs();
         if tool == SculptTool::Grab || !sample.is_usable(settings) {
             return false;
         }
-        let samples = self.gather(mesh, tool, settings, sample, face_limit);
+        let samples = self.gather(mesh, tool, settings, sample);
         let inverted = tool.can_invert() && settings.invert ^ sample.invert_modifier;
         let capped = dab_kind == DabKind::Spatial
             && tool.can_cap()
@@ -776,6 +826,7 @@ impl SculptEngine {
             })
             .collect::<Vec<_>>();
         if !matches!(tool, SculptTool::Smooth | SculptTool::Shrink) {
+            self.soften_squeezes(mesh, &mut moves);
             self.even_out(mesh, samples.len(), &mut moves);
         }
         self.displace(mesh, moves, Mover::Brush).is_some()
@@ -789,8 +840,8 @@ impl SculptEngine {
         tool: SculptTool,
         settings: &BrushSettings,
         sample: BrushSample,
-        face_limit: usize,
     ) -> Samples {
+        let face_limit = face_limit(mesh);
         let stroke = self.active.as_ref().expect("the stroke is active");
         let mut samples = Samples::from_slice(&[sample]);
         samples.extend(
@@ -1138,6 +1189,50 @@ impl SculptEngine {
         }
     }
 
+    /// Evens out the movement where it would push neighboring vertices into each other, such as in
+    /// a narrow gap or on a part that is smaller than the brush. The surface would fold there.
+    fn soften_squeezes(&mut self, mesh: &Mesh, moves: &mut [(u32, Vec3)]) {
+        const PASSES: usize = 8;
+        /// How much shorter an edge may get before its ends start to move alike, and when they do.
+        const ALLOWED: [f32; 2] = [0.15, 0.5];
+
+        self.slots.assign(
+            moves.iter().map(|&(vertex, _)| vertex),
+            mesh.positions.len(),
+        );
+        for _ in 0..PASSES {
+            let softened = map_items(moves.len(), |index| {
+                let (vertex, movement) = moves[index];
+                let position = mesh.positions[vertex as usize];
+                let neighbors = &mesh.topology.vertex_neighbors[vertex as usize];
+                let mut squeeze = 0.0_f32;
+                let mut sum = Vec3::ZERO;
+                for &neighbor in neighbors {
+                    let other = self
+                        .slots
+                        .get(neighbor)
+                        .map_or(Vec3::ZERO, |slot| moves[slot].1);
+                    let edge = mesh.positions[neighbor as usize] - position;
+                    let length = edge.length_squared().max(f32::MIN_POSITIVE);
+                    squeeze = squeeze.max((movement - other).dot(edge) / length);
+                    sum += other;
+                }
+                let weight = ((squeeze - ALLOWED[0]) / (ALLOWED[1] - ALLOWED[0])).clamp(0.0, 1.0);
+                (weight > 0.0).then(|| movement.lerp(sum / neighbors.len() as f32, weight))
+            });
+            let mut is_even = true;
+            for ((_, movement), softened) in moves.iter_mut().zip(softened) {
+                if let Some(softened) = softened {
+                    *movement = softened;
+                    is_even = false;
+                }
+            }
+            if is_even {
+                break;
+            }
+        }
+    }
+
     /// Slides vertices along the surface to where the triangles are too large, which undoes the
     /// squeezing and stretching of the brush. The shape stays the same, except where the surface is
     /// crumpled: it is smoothed there, before the next dabs make it worse.
@@ -1285,6 +1380,17 @@ impl SculptEngine {
         limit_movement(mesh, &self.slots, &mut moves, &faces);
 
         let stroke = self.active.as_mut().expect("the stroke is active");
+        let flawed = map_items(moves.len(), |index| {
+            let vertex = moves[index].0;
+            vertex < stroke.first_added_vertex
+                && !self.saved.contains(vertex)
+                && is_folded(mesh, vertex)
+        });
+        for (&(vertex, _), flawed) in moves.iter().zip(flawed) {
+            if flawed {
+                self.flawed.insert(vertex);
+            }
+        }
         for &(vertex, movement) in &moves {
             let position = &mut mesh.positions[vertex as usize];
             if vertex < stroke.first_added_vertex && self.saved.insert(vertex) {
@@ -1310,10 +1416,119 @@ impl SculptEngine {
         self.sample_committed = false;
     }
 
+    /// Relaxes the spots where the stroke has folded the surface. Everything else stays as it is,
+    /// and so do spots with as many folds as before.
+    fn unfold(&mut self, mesh: &mut Mesh) {
+        const PASSES: usize = 24;
+
+        let Some(stroke) = self.active.as_ref().filter(|stroke| stroke.moved) else {
+            return;
+        };
+        let added = stroke.first_added_vertex..mesh.positions.len() as u32;
+        let touched = stroke.positions.iter().map(|&(vertex, _)| vertex);
+        let touched = touched.chain(added).collect::<Vec<_>>();
+        self.visited.reset(mesh.positions.len());
+        for &vertex in touched.iter().filter(|&&v| !self.flawed.contains(v)) {
+            self.visited.insert(vertex);
+        }
+        let folded = map_items(touched.len(), |index| {
+            self.visited.contains(touched[index]) && is_folded(mesh, touched[index])
+        });
+        let folded = touched.iter().zip(folded).filter(|&(_, folded)| folded);
+        let mut folded = folded.map(|(&vertex, _)| vertex).collect::<Vec<_>>();
+        let folded_before = folded.clone();
+        // The relaxed vertices and where they were.
+        let mut relaxed = Vec::<(u32, Vec3)>::new();
+        self.pass_slots
+            .assign(std::iter::empty(), mesh.positions.len());
+        for _ in 0..PASSES {
+            // The neighbors make room, but only where the stroke has been.
+            let mut spots = folded.clone();
+            for &vertex in &folded {
+                spots.extend_from_slice(&mesh.topology.vertex_neighbors[vertex as usize]);
+            }
+            spots.sort_unstable();
+            spots.dedup();
+            spots.retain(|&vertex| {
+                self.visited.contains(vertex)
+                    && !mesh.topology.boundary_vertices[vertex as usize]
+                    && !mesh.topology.non_manifold_vertices[vertex as usize]
+            });
+            let moves = map_items(spots.len(), |index| {
+                let vertex = spots[index] as usize;
+                let neighbors = &mesh.topology.vertex_neighbors[vertex];
+                let sum = neighbors
+                    .iter()
+                    .map(|&neighbor| mesh.positions[neighbor as usize])
+                    .sum::<Vec3>();
+                let target = sum / neighbors.len() as f32 - mesh.positions[vertex];
+                (spots[index], target * (0.5 * (1.0 - mesh.mask[vertex])))
+            });
+            for &vertex in &spots {
+                if self.pass_slots.get(vertex).is_none() {
+                    self.pass_slots.insert(vertex, relaxed.len() as u32);
+                    relaxed.push((vertex, mesh.positions[vertex as usize]));
+                }
+            }
+            let Some(faces) = self.displace(mesh, moves, Mover::Grab) else {
+                break;
+            };
+            folded = faces
+                .into_iter()
+                .flat_map(|face| mesh.triangles[face as usize])
+                .collect();
+            folded.sort_unstable();
+            folded.dedup();
+            folded.retain(|&vertex| self.visited.contains(vertex) && is_folded(mesh, vertex));
+        }
+
+        // Connected vertices form a spot. Folds next to one belong to it, too.
+        let mut spot_of = vec![u32::MAX; relaxed.len()];
+        let mut balance = Vec::<i32>::new();
+        for first in 0..relaxed.len() {
+            if spot_of[first] != u32::MAX {
+                continue;
+            }
+            let spot = balance.len() as u32;
+            balance.push(0);
+            spot_of[first] = spot;
+            let mut open = vec![first];
+            while let Some(slot) = open.pop() {
+                for &neighbor in &mesh.topology.vertex_neighbors[relaxed[slot].0 as usize] {
+                    if let Some(next) = self.pass_slots.get(neighbor)
+                        && spot_of[next] == u32::MAX
+                    {
+                        spot_of[next] = spot;
+                        open.push(next);
+                    }
+                }
+            }
+        }
+        for (vertices, change) in [(&folded_before, -1), (&folded, 1)] {
+            for &vertex in vertices {
+                let neighbors = &mesh.topology.vertex_neighbors[vertex as usize];
+                let slot = std::iter::once(&vertex)
+                    .chain(neighbors)
+                    .find_map(|&vertex| self.pass_slots.get(vertex));
+                if let Some(slot) = slot {
+                    balance[spot_of[slot] as usize] += change;
+                }
+            }
+        }
+        let restored = relaxed
+            .iter()
+            .zip(&spot_of)
+            .filter(|&(_, &spot)| balance[spot as usize] >= 0)
+            .map(|(&(vertex, position), _)| (vertex, position - mesh.positions[vertex as usize]))
+            .collect();
+        self.displace(mesh, restored, Mover::Grab);
+    }
+
     /// Finishes the stroke. A stroke that moved nothing also restores the triangles.
     #[must_use]
     pub fn end_stroke(&mut self, mesh: &mut Mesh) -> StrokeOutcome {
         self.clear_step_outputs();
+        self.unfold(mesh);
         let Some(stroke) = self.active.take() else {
             return StrokeOutcome::default();
         };
@@ -1386,6 +1601,17 @@ fn mean_edge_length(mesh: &Mesh, vertices: &[u32]) -> Option<f32> {
         }
     }
     (count != 0).then(|| sum / count as f32)
+}
+
+/// Whether a face at the vertex looks the other way than the surface around it.
+pub(crate) fn is_folded(mesh: &Mesh, vertex: u32) -> bool {
+    let normal = mesh.normals[vertex as usize];
+    mesh.topology.vertex_triangles[vertex as usize]
+        .iter()
+        .any(|&face| {
+            let [a, b, c] = mesh.triangles[face as usize].map(|v| mesh.positions[v as usize]);
+            (b - a).cross(c - a).dot(normal) < 0.0
+        })
 }
 
 /// The neighbors to which a vertex has a sharp edge. Along an edge of the model there are two, and
@@ -1835,7 +2061,7 @@ mod tests {
             let point = from.lerp(to, step as f32 / steps.max(1) as f32);
             if let Some(hit) = mesh.raycast(point + Vec3::Z * 100.0, Vec3::NEG_Z) {
                 let sample = BrushSample::from_hit(&hit, 1.0, false, spacing);
-                engine.apply_sample(mesh, tool, settings, sample, DabKind::Spatial);
+                engine.apply_whole_sample(mesh, tool, settings, sample);
             }
         }
     }
@@ -1927,13 +2153,7 @@ mod tests {
                 let point = Vec3::new(step as f32 * gap * settings.radius - 0.6, 0.0, 1.0);
                 let hit = mesh.raycast(point, Vec3::NEG_Z).unwrap();
                 let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
-                engine.apply_sample(
-                    &mut mesh,
-                    SculptTool::Draw,
-                    &settings,
-                    sample,
-                    DabKind::Spatial,
-                );
+                engine.apply_whole_sample(&mut mesh, SculptTool::Draw, &settings, sample);
             }
             [-0.45, -0.3, -0.15, 0.0, 0.15, 0.3, 0.45].map(|x| height_at(&mesh, x, 0.0))
         };
@@ -1953,13 +2173,7 @@ mod tests {
             for &x in centers {
                 let hit = mesh.raycast(Vec3::new(x, 0.0, 1.0), Vec3::NEG_Z).unwrap();
                 let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
-                engine.apply_sample(
-                    &mut mesh,
-                    SculptTool::Pinch,
-                    &settings,
-                    sample,
-                    DabKind::Spatial,
-                );
+                engine.apply_whole_sample(&mut mesh, SculptTool::Pinch, &settings, sample);
             }
             mesh.positions
         };
@@ -2135,6 +2349,81 @@ mod tests {
                 .all(|position| position.max_element() < 1.003)
         );
         assert!(height_at(&mesh, 0.99, 0.0) < 0.99);
+    }
+
+    #[test]
+    fn a_far_sample_is_reached_in_single_steps() {
+        let settings = settings(SculptTool::Draw, 0.3);
+        let mut mesh = flat(40);
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(&mesh);
+        let sample = |mesh: &Mesh, x: f32| {
+            let hit = mesh.raycast(Vec3::new(x, 0.0, 1.0), Vec3::NEG_Z).unwrap();
+            BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING)
+        };
+        let start = sample(&mesh, 0.0);
+        engine.apply_sample(
+            &mut mesh,
+            SculptTool::Draw,
+            &settings,
+            start,
+            DabKind::Spatial,
+        );
+        assert_eq!(engine.waiting_tool(), None);
+        let far = sample(&mesh, 0.25);
+        engine.apply_sample(
+            &mut mesh,
+            SculptTool::Draw,
+            &settings,
+            far,
+            DabKind::Spatial,
+        );
+        let mut steps = 1;
+        while engine.waiting_tool() == Some(SculptTool::Draw) {
+            assert!(engine.apply_waiting_dab(&mut mesh));
+            steps += 1;
+        }
+        assert_eq!(steps, 6);
+        assert!(!engine.apply_waiting_dab(&mut mesh));
+    }
+
+    #[test]
+    fn the_end_of_a_stroke_removes_folds_but_keeps_older_ones() {
+        let fold = |mesh: &Mesh, center: Vec3| {
+            let vertex = (0..mesh.positions.len())
+                .min_by(|&a, &b| {
+                    let [a, b] = [a, b].map(|v| mesh.positions[v].distance(center));
+                    a.total_cmp(&b)
+                })
+                .unwrap() as u32;
+            (vertex, Vec3::new(0.12, 0.0, 0.0))
+        };
+        let folds = |mesh: &Mesh| {
+            (0..mesh.positions.len() as u32)
+                .filter(|&vertex| is_folded(mesh, vertex))
+                .collect::<Vec<_>>()
+        };
+        let mut mesh = flat(40);
+        let (old, movement) = fold(&mesh, Vec3::new(-0.5, 0.0, 0.0));
+        mesh.positions[old as usize] += movement;
+        mesh.rebuild();
+        let older = folds(&mesh);
+        assert!(!older.is_empty());
+        let original = mesh.clone();
+
+        let mut engine = SculptEngine::default();
+        engine.begin_stroke(&mesh);
+        let added = fold(&mesh, Vec3::new(0.5, 0.0, 0.0));
+        engine.displace(&mut mesh, vec![added], Mover::Brush);
+        assert!(folds(&mesh).len() > older.len());
+        let edit = engine.end_stroke(&mut mesh).edit;
+        assert_eq!(folds(&mesh), older);
+        assert_eq!(
+            mesh.positions[old as usize],
+            original.positions[old as usize]
+        );
+        let _ = edit.apply_before(&mut mesh);
+        assert_eq!(mesh.positions, original.positions);
     }
 
     /// Strokes along sharp edges once shredded them and filled the memory with triangles.
@@ -2459,7 +2748,7 @@ mod tests {
                     }
                 }
             } else if let Some(sample) = sample {
-                engine.apply_sample(mesh, tool, &settings, sample, DabKind::Spatial);
+                engine.apply_whole_sample(mesh, tool, &settings, sample);
             }
             assert!(mesh.triangles.len() <= faces + MAX_ADDED_FACES + 2);
             target += noise.direction() * 0.1;
@@ -2579,7 +2868,7 @@ mod tests {
                 let started = Instant::now();
                 let hit = mesh.raycast(point, Vec3::NEG_Z).unwrap();
                 let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
-                engine.apply_sample(&mut mesh, tool, &settings, sample, DabKind::Spatial);
+                engine.apply_whole_sample(&mut mesh, tool, &settings, sample);
                 times.push(started.elapsed());
                 updated = updated.max(engine.take_updated_vertices().len());
             }

@@ -3157,7 +3157,7 @@ if Button::new("Voxel remesh", Kind::Secondary)
 
                     let finished = self.stroke_sampler.as_ref().is_some_and(|sampler| {
                         sampler.is_released() && !sampler.has_pending_path()
-                    });
+                    }) && self.sculpt.waiting_tool().is_none();
                     if finished {
                         self.finish_pointer_stroke();
                     }
@@ -3227,25 +3227,34 @@ if Button::new("Voxel remesh", Kind::Secondary)
         let mut processed = 0;
         let mut late = false;
         while processed < MAX_DABS_PER_FRAME {
-            let spread = self.dab_spread;
-            let dab = self
-                .stroke_sampler
-                .as_mut()
-                .and_then(|sampler| sampler.next_spatial_dab(spread));
-            let Some(dab) = dab else {
-                break;
-            };
-            self.apply_pointer_sample(
-                dab.context,
-                PointerDab {
-                    position: dab.position,
-                    pressure: dab.pressure,
-                    modifiers: dab.modifiers,
-                    hit: None,
-                    kind: DabKind::Spatial,
-                    spacing: dab.spacing / dab.context.radius_points,
-                },
-            );
+            if let Some(tool) = self.sculpt.waiting_tool() {
+                let mesh = self
+                    .document
+                    .as_mut()
+                    .and_then(|document| document.mesh.as_mut());
+                let changed = mesh.is_some_and(|mesh| self.sculpt.apply_waiting_dab(mesh));
+                self.consume_sculpt_step(changed, tool != SculptTool::Mask);
+            } else {
+                let spread = self.dab_spread;
+                let dab = self
+                    .stroke_sampler
+                    .as_mut()
+                    .and_then(|sampler| sampler.next_spatial_dab(spread));
+                let Some(dab) = dab else {
+                    break;
+                };
+                self.apply_pointer_sample(
+                    dab.context,
+                    PointerDab {
+                        position: dab.position,
+                        pressure: dab.pressure,
+                        modifiers: dab.modifiers,
+                        hit: None,
+                        kind: DabKind::Spatial,
+                        spacing: dab.spacing / dab.context.radius_points,
+                    },
+                );
+            }
             processed += 1;
             if started.elapsed() >= SCULPT_FRAME_BUDGET {
                 late = true;
@@ -3259,7 +3268,8 @@ if Button::new("Voxel remesh", Kind::Secondary)
             sampler.record_spatial_dab();
         }
         // Dabs that cannot keep up with the pointer get further apart, but have more effect each.
-        self.dab_spread = if late && sampler.has_pending_path() {
+        let is_behind = sampler.has_pending_path() || self.sculpt.waiting_tool().is_some();
+        self.dab_spread = if late && is_behind {
             (self.dab_spread * 1.25).min(MAX_DAB_SPREAD)
         } else {
             (self.dab_spread / 1.05).max(1.0)
@@ -3530,7 +3540,7 @@ impl eframe::App for SculptLiteApp {
         ui::drop_overlay(&context, "Drop an STL to open");
 
         if let Some(sampler) = &self.stroke_sampler {
-            if sampler.has_pending_path() {
+            if sampler.has_pending_path() || self.sculpt.waiting_tool().is_some() {
                 context.request_repaint();
             } else {
                 let pointer = sampler.pointer();

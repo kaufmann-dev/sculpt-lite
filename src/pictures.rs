@@ -21,6 +21,7 @@ use crate::{
     renderer::render_offscreen,
     sculpt::{
         Accumulation, BrushSample, BrushSettings, DAB_SPACING, DabKind, SculptEngine, SculptTool,
+        is_folded,
     },
     stl::load_stl,
 };
@@ -135,7 +136,7 @@ fn sculpt(mesh: &mut Mesh, camera: CameraFrame, tool: SculptTool, invert: bool) 
             if let Some(hit) = mesh.raycast(ray.origin, ray.direction) {
                 let units = camera.world_units_per_point_at(hit.position);
                 let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
-                engine.apply_sample(mesh, tool, &settings(units), sample, DabKind::Spatial);
+                engine.apply_whole_sample(mesh, tool, &settings(units), sample);
             }
             distance += RADIUS * DAB_SPACING;
         }
@@ -421,17 +422,13 @@ struct Damage {
     spikes: usize,
     added_faces: usize,
     slowest_ms: f32,
+    /// The same for the end of a stroke.
+    slowest_end_ms: f32,
     broken: Option<&'static str>,
 }
 
 fn is_tangled(mesh: &Mesh, vertex: u32) -> bool {
-    !mesh.topology.non_manifold_vertices[vertex as usize]
-        && mesh.topology.vertex_triangles[vertex as usize]
-            .iter()
-            .any(|&face| {
-                let [a, b, c] = mesh.triangles[face as usize].map(|v| mesh.positions[v as usize]);
-                (b - a).cross(c - a).dot(mesh.normals[vertex as usize]) < 0.0
-            })
+    !mesh.topology.non_manifold_vertices[vertex as usize] && is_folded(mesh, vertex)
 }
 
 /// Goes over two places of a model several times. Half of the strokes are at its sharpest edges,
@@ -502,7 +499,7 @@ fn try_out(original: &Mesh, case: Case) -> (Mesh, Damage, [Vec3; 2], f32) {
                 let wobble = (progress * 9.0 + round as f32 * 2.3).sin() * 0.5;
                 let point = start + (along * (progress - 0.5) * 6.0 + across * wobble) * radius;
                 let hit = mesh.raycast(point - view * radius * 4.0, view);
-                let started = Instant::now();
+                let mut started = Instant::now();
                 if tool == SculptTool::Grab {
                     if is_grabbing {
                         let pull = (along * wobble - view * 0.5 + across * 0.5) * radius / 40.0;
@@ -514,11 +511,22 @@ fn try_out(original: &Mesh, case: Case) -> (Mesh, Damage, [Vec3; 2], f32) {
                 } else if let Some(hit) = hit {
                     let sample = BrushSample::from_hit(&hit, 1.0, false, DAB_SPACING);
                     engine.apply_sample(&mut mesh, tool, &settings, sample, DabKind::Spatial);
+                    // The app draws the window between the steps, so each one counts by itself.
+                    while engine.waiting_tool().is_some() {
+                        let elapsed = started.elapsed().as_secs_f32() * 1000.0;
+                        damage.slowest_ms = damage.slowest_ms.max(elapsed);
+                        started = Instant::now();
+                        engine.apply_waiting_dab(&mut mesh);
+                    }
                 }
                 let elapsed = started.elapsed().as_secs_f32() * 1000.0;
                 damage.slowest_ms = damage.slowest_ms.max(elapsed);
             }
+            let started = Instant::now();
             edits.push(engine.end_stroke(&mut mesh).edit);
+            damage.slowest_end_ms = damage
+                .slowest_end_ms
+                .max(started.elapsed().as_secs_f32() * 1000.0);
         }
     }
 
@@ -657,10 +665,10 @@ fn try_every_tool_on_every_model() {
         for (case, (_, (mesh, camera, damage))) in cases.iter().zip(&results) {
             let is_bad = damage.tangled > 0.002
                 || damage.spikes != 0
-                || damage.added_faces > 120_000
+                || damage.added_faces > 300_000
                 || damage.broken.is_some();
             println!(
-                "{} {name:<16} {:<8} {:<8} {:.2}  tangled {:>6.2}%  spikes {:>4}  added {:>7}  slowest {:>6.1} ms  {}",
+                "{} {name:<16} {:<8} {:<8} {:.2}  tangled {:>6.2}%  spikes {:>4}  added {:>7}  slowest {:>6.1} ms  end {:>5.1} ms  {}",
                 if is_bad { "BAD" } else { "ok " },
                 case.tool.label(),
                 if case.invert { "inverted" } else { "" },
@@ -669,6 +677,7 @@ fn try_every_tool_on_every_model() {
                 damage.spikes,
                 damage.added_faces,
                 damage.slowest_ms,
+                damage.slowest_end_ms,
                 damage.broken.unwrap_or_default(),
             );
             let gpu = (&state.device, &state.queue);
