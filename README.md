@@ -1,6 +1,6 @@
 # SculptLite
 
-[Install](#install) · [Controls](#controls) · [Brushes](#brushes) · [Voxel remeshing](#voxel-remeshing) ·
+[Install](#install) · [Controls](#controls) · [Looks](#looks) · [Brushes](#brushes) · [Voxel remeshing](#voxel-remeshing) ·
 [Development](#development)
 
 A native desktop app for Windows, macOS, and Linux that shows STL files and edits them when you want to. A file opens in a plain
@@ -70,7 +70,7 @@ Fly defaults to **Level** movement (`W/S` and `A/D` stay horizontal); switch to 
 | Edit, back to viewing      | `E`                                              |
 | Undo, redo                 | `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` or `Ctrl/Cmd+Y` |
 | Frame mesh, Orbit/Fly mode | `F`, `V`                                         |
-| Wireframe overlay          | `W`                                              |
+| Next look, wireframe       | `L`, `W`                                         |
 | Sculpt, smooth, invert     | Left-click/drag, hold `Shift`, hold `Ctrl`       |
 | Radius, strength, hardness | `[` / `]`, `-` / `=`, `,` / `.`                  |
 | Cycle stroke mode, invert  | `A`, `I`                                         |
@@ -78,6 +78,18 @@ Fly defaults to **Level** movement (`W/S` and `A/D` stay horizontal); switch to 
 | Invert mask, clear mask    | `Ctrl/Cmd+I`, `Ctrl/Cmd+Backspace`               |
 
 The shortcuts for sculpting, masks, and undo only work while editing.
+
+## Looks
+
+The bar at the bottom right of the viewport switches how the model is colored and lit. This never changes the file.
+
+| Look    | Good for                                              |
+| ------- | ----------------------------------------------------- |
+| Studio  | Most models; neutral grey on a dark background        |
+| Clay    | Organic shapes; warm and matte, with masks in blue    |
+| Light   | Bright rooms and screenshots; light background        |
+| Relief  | Scratches and shallow detail; light from the side     |
+| Normals | Shapes that are hard to read; colored by direction    |
 
 ## Brushes
 

@@ -3,7 +3,10 @@
 mod app;
 mod camera;
 mod history;
+mod look;
 mod mesh;
+#[cfg(test)]
+mod pictures;
 mod renderer;
 mod sculpt;
 mod stl;

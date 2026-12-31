@@ -687,6 +687,19 @@ impl Mesh {
             .unwrap_or(Vec3::ZERO)
     }
 
+    /// Whether the faces around a vertex meet at sharp angles (1) or form a smooth surface (0).
+    pub(crate) fn vertex_sharpness(&self, vertex: u32) -> f32 {
+        let normal = self.normals[vertex as usize];
+        let smallest = self.topology.vertex_triangles[vertex as usize]
+            .iter()
+            .map(|&face| {
+                let triangle = self.triangles[face as usize];
+                face_cosine(triangle.map(|index| self.positions[index as usize]), normal)
+            })
+            .fold(1.0, f32::min);
+        sharpness(smallest)
+    }
+
     /// Recomputes only normals and BVH branches touched by moved vertices.
     ///
     /// Returns the complete set of vertices whose render normals changed, so
@@ -1545,19 +1558,42 @@ fn replace_item<A: smallvec::Array<Item = u32>>(items: &mut SmallVec<A>, from: u
     }
 }
 
-/// The same normals as those of a [`Mesh`], from triangles alone.
-pub(crate) fn soup_normals(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<Vec3> {
-    let mut normals = vec![Vec3::ZERO; positions.len()];
+/// The same normals and sharpness as those of a [`Mesh`], from triangles alone.
+pub(crate) fn soup_shading(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<(Vec3, f32)> {
+    let corners = |triangle: [u32; 3]| triangle.map(|index| positions[index as usize]);
+    let mut shading = vec![(Vec3::ZERO, 1.0_f32); positions.len()];
     for &triangle in triangles {
-        let corners = triangle.map(|index| positions[index as usize]);
         for vertex in triangle {
-            normals[vertex as usize] += corner_normal(corners, triangle, vertex);
+            shading[vertex as usize].0 += corner_normal(corners(triangle), triangle, vertex);
         }
     }
-    for normal in &mut normals {
+    for (normal, _) in &mut shading {
         *normal = normal.normalize_or_zero();
     }
-    normals
+    for &triangle in triangles {
+        for vertex in triangle {
+            let (normal, cosine) = &mut shading[vertex as usize];
+            *cosine = cosine.min(face_cosine(corners(triangle), *normal));
+        }
+    }
+    for (_, cosine) in &mut shading {
+        *cosine = sharpness(*cosine);
+    }
+    shading
+}
+
+/// The cosine of the angle between a face and a vertex normal.
+fn face_cosine([a, b, c]: [Vec3; 3], normal: Vec3) -> f32 {
+    let cross = (b - a).cross(c - a);
+    cross.dot(normal) / cross.length().max(f32::MIN_POSITIVE)
+}
+
+/// 0 while all faces around a vertex are within 30 degrees of its normal, 1 from 42 degrees on.
+/// The corners of a cube have 55 degrees and its edges 45.
+fn sharpness(smallest_cosine: f32) -> f32 {
+    const SMOOTH: f32 = 0.866;
+    const SHARP: f32 = 0.743;
+    ((SMOOTH - smallest_cosine) / (SMOOTH - SHARP)).clamp(0.0, 1.0)
 }
 
 /// The unit normal of a face, scaled by its angle at one of its corners.
@@ -2218,6 +2254,23 @@ pub(crate) mod tests {
         let coarse = mesh.connected_vertices(0, center, 0.1, 0.5, &mut marks, &mut vertices);
         assert!(vertices.is_empty(), "the brush lies inside of one face");
         assert_eq!(coarse, [0]);
+    }
+
+    #[test]
+    fn hard_edges_are_sharp_and_a_preview_is_shaded_like_the_mesh() {
+        let mesh = cube();
+        assert!((0..8).all(|vertex| mesh.vertex_sharpness(vertex) == 1.0));
+        let mut mesh = square();
+        assert!((0..4).all(|vertex| mesh.vertex_sharpness(vertex) == 0.0));
+        mesh.positions[0].z = 0.4;
+        mesh.rebuild();
+        for mesh in [cube(), mesh] {
+            let preview = soup_shading(&mesh.positions, &mesh.triangles);
+            for (vertex, (normal, sharpness)) in preview.into_iter().enumerate() {
+                assert!(normal.distance(mesh.normals[vertex]) < 1.0e-5);
+                assert!((sharpness - mesh.vertex_sharpness(vertex as u32)).abs() < 1.0e-4);
+            }
+        }
     }
 
     #[test]

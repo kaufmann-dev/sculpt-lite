@@ -18,6 +18,7 @@ use super::{
 use crate::{
     camera::{CameraMode, FlyMovementMode, RotationMode},
     history::{HistoryEntry, LocalEdit, PositionChange},
+    look::Look,
     sculpt::SculptTool,
 };
 
@@ -187,6 +188,26 @@ fn a_file_can_be_looked_at_while_it_is_still_loading() {
     harness.get_by_label("1,234,567 faces · 20.0 × 20.0 × 20.0");
     assert!(harness.get_by_label("Edit").accesskit_node().is_disabled());
     assert!(!harness.get_by_label("Frame").accesskit_node().is_disabled());
+}
+
+#[test]
+fn every_look_can_be_chosen_with_the_mouse_and_the_keyboard() {
+    let mut harness = harness(vec2(900.0, 600.0));
+    load(&mut harness);
+    for look in Look::ALL {
+        harness.get_by_label(look.label()).click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().look, look);
+    }
+    picture(&mut harness, "looks");
+    for look in Look::ALL {
+        harness.key_press(Key::L);
+        harness.run_steps(3);
+        assert_eq!(harness.state().look, look);
+    }
+    harness.get_by_label("Wireframe").click();
+    harness.run_steps(3);
+    assert!(harness.state().wireframe);
 }
 
 #[test]

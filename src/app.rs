@@ -22,6 +22,7 @@ use crate::{
         History, HistoryAction, HistoryDirection, HistoryEntry, LocalEdit, MaskChange,
         MeshSnapshot, PendingMeshReplacement,
     },
+    look::Look,
     mesh::{CleanupReport, Mesh, RayHit},
     renderer::{BrushCursor, MeshGpuPreparer, PreparedMeshUpload, ViewportRenderer},
     sculpt::{
@@ -230,6 +231,7 @@ enum ShortcutAction {
     Frame,
     ToggleCameraMode,
     ToggleWireframe,
+    NextLook,
     SelectTool(SculptTool),
     AdjustRadius(ShortcutDirection),
     AdjustStrength(ShortcutDirection),
@@ -254,7 +256,7 @@ const fn shortcut(modifiers: Modifiers, key: Key, action: ShortcutAction) -> Sho
     }
 }
 
-const SHORTCUT_BINDINGS: [ShortcutBinding; 33] = [
+const SHORTCUT_BINDINGS: [ShortcutBinding; 34] = [
     // Put shortcuts with required Shift modifiers before their less-specific
     // variants because egui permits extra Shift for logical key matching.
     shortcut(
@@ -280,6 +282,7 @@ const SHORTCUT_BINDINGS: [ShortcutBinding; 33] = [
     shortcut(Modifiers::NONE, Key::F, ShortcutAction::Frame),
     shortcut(Modifiers::NONE, Key::V, ShortcutAction::ToggleCameraMode),
     shortcut(Modifiers::NONE, Key::W, ShortcutAction::ToggleWireframe),
+    shortcut(Modifiers::NONE, Key::L, ShortcutAction::NextLook),
     shortcut(
         Modifiers::NONE,
         Key::Num1,
@@ -404,7 +407,7 @@ struct ShortcutAvailability {
 fn shortcut_is_enabled(action: ShortcutAction, availability: ShortcutAvailability) -> bool {
     let editable = availability.mesh_ready && availability.editing;
     match action {
-        ShortcutAction::ToggleWireframe => true,
+        ShortcutAction::ToggleWireframe | ShortcutAction::NextLook => true,
         ShortcutAction::Open => availability.actions_ready,
         ShortcutAction::Frame | ShortcutAction::ToggleCameraMode => availability.view_ready,
         ShortcutAction::ToggleEditing => availability.mesh_ready,
@@ -1099,6 +1102,7 @@ pub struct SculptLiteApp {
     airbrush_dabs_per_second: f32,
     brush_radius_points: f32,
     voxel_remesh_settings: VoxelRemeshSettings,
+    look: Look,
     wireframe: bool,
     show_quick_controls: bool,
     stroke_sampler: Option<StrokeSampler<SculptInput>>,
@@ -1157,6 +1161,7 @@ impl SculptLiteApp {
             airbrush_dabs_per_second: DEFAULT_AIRBRUSH_DABS_PER_SECOND,
             brush_radius_points: INITIAL_BRUSH_RADIUS_POINTS,
             voxel_remesh_settings: VoxelRemeshSettings::default(),
+            look: Look::default(),
             wireframe: false,
             show_quick_controls: true,
             stroke_sampler: None,
@@ -2046,6 +2051,10 @@ impl SculptLiteApp {
                 self.set_camera_mode(mode, context);
             }
             ShortcutAction::ToggleWireframe => self.wireframe = !self.wireframe,
+            ShortcutAction::NextLook => {
+                self.look = self.look.next();
+                self.status = format!("{} look", self.look.label());
+            }
             ShortcutAction::SelectTool(tool) => self.tool = tool,
             ShortcutAction::AdjustRadius(direction) => match direction {
                 ShortcutDirection::Decrease => {
@@ -2231,18 +2240,6 @@ impl SculptLiteApp {
                             }
                         }
                     });
-                    if Button::new("Wireframe", Kind::Secondary)
-                        .icon(Icon::Wireframe)
-                        .selected(self.wireframe)
-                        .show(ui)
-                        .on_hover_text(shortcut_tooltip(
-                            context,
-                            &[ShortcutAction::ToggleWireframe],
-                        ))
-                        .clicked()
-                    {
-                        self.wireframe = !self.wireframe;
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (label, icon) = if editing {
                             ("Done", Icon::Check)
@@ -2768,6 +2765,49 @@ if Button::new("Voxel remesh", Kind::Secondary)
         });
     }
 
+    /// The switch between the looks, in the corner of the viewport.
+    fn look_bar(&mut self, context: &egui::Context, viewport: Rect) {
+        egui::Area::new(egui::Id::unique("look_bar"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::RIGHT_BOTTOM)
+            .fixed_pos(viewport.max - Vec2::splat(12.0))
+            .show(context, |ui| {
+                ui::overlay_frame().inner_margin(6).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for look in Look::ALL {
+                            let tooltip = format!(
+                                "{} · {}. {}",
+                                look.label(),
+                                look.description(),
+                                shortcut_label(context, "Next look", &[ShortcutAction::NextLook])
+                            );
+                            if ui::look_swatch(ui, look, look == self.look, &tooltip).clicked() {
+                                self.look = look;
+                            }
+                        }
+                        ui::separator(ui);
+                        // Edges are not known before the mesh has loaded completely.
+                        let loading =
+                            matches!(self.background_task, Some(BackgroundTask::Import { .. }));
+                        if Button::new("Wireframe", Kind::Secondary)
+                            .icon(Icon::Wireframe)
+                            .enabled(!loading)
+                            .selected(self.wireframe)
+                            .show(ui)
+                            .on_hover_text(shortcut_tooltip(
+                                context,
+                                &[ShortcutAction::ToggleWireframe],
+                            ))
+                            .clicked()
+                        {
+                            self.wireframe = !self.wireframe;
+                        }
+                    });
+                });
+            });
+    }
+
     fn viewport(&mut self, root_ui: &mut egui::Ui, context: &egui::Context) {
         self.begin_frame_render_batch();
         egui::CentralPanel::default()
@@ -2891,11 +2931,13 @@ if Button::new("Voxel remesh", Kind::Secondary)
                         cursor
                     });
                 if let Some(renderer) = &self.renderer {
-                    renderer.update_camera(camera_frame);
-                    renderer.paint(ui, rect, cursor, self.wireframe);
+                    renderer.update_view(camera_frame, self.look);
+                    renderer.paint(ui, rect, self.look, cursor, self.wireframe);
                 } else {
-                    ui.painter().rect_filled(rect, 0.0, theme::WELL);
+                    ui.painter()
+                        .rect_filled(rect, 0.0, self.look.style().background);
                 }
+                self.look_bar(context, rect);
 
                 let mut quick_controls_rect = Rect::NOTHING;
                 if self.show_quick_controls {

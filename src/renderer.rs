@@ -7,10 +7,12 @@ use eframe::egui::{Color32, PaintCallback, Pos2, Rect, Stroke, Ui};
 use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt as _;
 use glam::Vec3;
+use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::camera::CameraFrame;
-use crate::mesh::{Mesh, TopologyChanges, soup_normals};
+use crate::look::{Look, Style};
+use crate::mesh::{Mesh, PARALLEL_THRESHOLD, TopologyChanges, soup_shading};
 
 pub const REQUIRED_DEPTH_BITS: u8 = 32;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -118,17 +120,17 @@ impl ViewportRenderer {
 
     /// Updates view and lighting uniforms. Call after camera input and whenever
     /// the viewport aspect ratio changes.
-    pub fn update_camera(&self, camera: CameraFrame) {
+    pub fn update_view(&self, camera: CameraFrame, look: Look) {
         let mut input = self
             .shared
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let uniform = CameraUniform::from_camera(camera);
-        if input.camera == uniform {
+        let uniform = ViewUniform::new(camera, look);
+        if input.view == uniform {
             return;
         }
-        input.camera = uniform;
-        input.camera_revision = input.camera_revision.wrapping_add(1);
+        input.view = uniform;
+        input.view_revision = input.view_revision.wrapping_add(1);
     }
 
     /// Builds the backend-specific callback for callers that manage painter
@@ -145,9 +147,16 @@ impl ViewportRenderer {
     }
 
     /// Paints a clipped studio viewport and an optional screen-space brush ring.
-    pub fn paint(&self, ui: &Ui, rect: Rect, brush_cursor: Option<BrushCursor>, wireframe: bool) {
+    pub fn paint(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        look: Look,
+        brush_cursor: Option<BrushCursor>,
+        wireframe: bool,
+    ) {
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        painter.rect_filled(rect, 0.0, crate::theme::WELL);
+        painter.rect_filled(rect, 0.0, look.style().background);
         painter.add(self.paint_callback(rect, wireframe));
 
         if let Some(cursor) = brush_cursor.filter(|cursor| {
@@ -160,8 +169,12 @@ impl ViewportRenderer {
             } else {
                 cursor.color
             };
-            painter.circle_stroke(cursor.center, cursor.radius_points, Stroke::new(1.5, color));
-            painter.circle_filled(cursor.center, 1.75, color);
+            // The dark outline keeps the ring visible on light surfaces.
+            for (width, color) in [(3.5, Color32::from_black_alpha(150)), (1.5, color)] {
+                let ring = Stroke::new(width, color);
+                painter.circle_stroke(cursor.center, cursor.radius_points, ring);
+                painter.circle_filled(cursor.center, 1.0 + width * 0.5, color);
+            }
         }
     }
 }
@@ -170,10 +183,10 @@ impl ViewportRenderer {
 struct RenderInput {
     vertex_revision: u64,
     topology_revision: u64,
-    camera_revision: u64,
+    view_revision: u64,
     mesh: MeshUpload,
     prepared_gpu: Option<PendingPreparedGpuMesh>,
-    camera: CameraUniform,
+    view: ViewUniform,
     dirty_vertices: Vec<u32>,
     dirty_faces: Vec<u32>,
     dirty_edges: Vec<u32>,
@@ -191,13 +204,21 @@ impl RenderInput {
             .vertices
             .resize(mesh.positions.len(), GpuVertex::default());
         let added = known_vertices as u32..mesh.positions.len() as u32;
-        for vertex in changed_vertices.iter().copied().chain(added) {
-            let index = vertex as usize;
-            if index < mesh.positions.len() {
-                self.mesh.vertices[index] = MeshUpload::vertex(mesh, index);
-                self.dirty_vertices.push(vertex);
-            }
+        let known = changed_vertices
+            .iter()
+            .copied()
+            .filter(|&vertex| (vertex as usize) < mesh.positions.len());
+        let changed = known.chain(added).collect::<Vec<_>>();
+        let vertex = |&vertex: &u32| MeshUpload::vertex(mesh, vertex as usize);
+        let vertices = if changed.len() < PARALLEL_THRESHOLD {
+            changed.iter().map(vertex).collect::<Vec<_>>()
+        } else {
+            changed.par_iter().map(vertex).collect()
+        };
+        for (&index, vertex) in changed.iter().zip(vertices) {
+            self.mesh.vertices[index as usize] = vertex;
         }
+        self.dirty_vertices.extend(changed);
         self.vertex_revision = self.vertex_revision.wrapping_add(1);
 
         if !topology.is_empty() {
@@ -285,15 +306,16 @@ impl MeshGpuPreparer {
         positions: &[Vec3],
         triangles: &[[u32; 3]],
     ) -> PreparedMeshUpload {
-        let normals = soup_normals(positions, triangles);
+        let shading = soup_shading(positions, triangles);
         self.prepare(MeshUpload {
             vertices: positions
                 .iter()
-                .zip(normals)
-                .map(|(position, normal)| GpuVertex {
+                .zip(shading)
+                .map(|(position, (normal, sharpness))| GpuVertex {
                     position: position.to_array(),
                     normal: normal.to_array(),
-                    ..GpuVertex::default()
+                    sharpness,
+                    mask: 0.0,
                 })
                 .collect(),
             triangles: triangles.to_vec(),
@@ -314,7 +336,11 @@ impl MeshGpuPreparer {
 impl MeshUpload {
     fn from_mesh(mesh: &Mesh) -> Self {
         let mut vertices = Vec::with_capacity(upload_capacity(mesh.positions.len()));
-        vertices.extend((0..mesh.positions.len()).map(|index| Self::vertex(mesh, index)));
+        vertices.par_extend(
+            (0..mesh.positions.len())
+                .into_par_iter()
+                .map(|index| Self::vertex(mesh, index)),
+        );
         let mut triangles = Vec::with_capacity(upload_capacity(mesh.triangles.len()));
         triangles.extend_from_slice(&mesh.triangles);
         let mut edges = Vec::with_capacity(upload_capacity(mesh.topology.edges.len()));
@@ -331,7 +357,7 @@ impl MeshUpload {
             position: mesh.positions[index].to_array(),
             mask: mesh.mask[index],
             normal: mesh.normals[index].to_array(),
-            _padding: 0.0,
+            sharpness: mesh.vertex_sharpness(index as u32),
         }
     }
 }
@@ -369,12 +395,13 @@ struct GpuVertex {
     position: [f32; 3],
     mask: f32,
     normal: [f32; 3],
-    _padding: f32,
+    /// 1 where the surrounding faces meet at sharp angles, 0 where they form a smooth surface.
+    sharpness: f32,
 }
 
 impl GpuVertex {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3];
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32];
 
     fn layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
@@ -386,36 +413,58 @@ impl GpuVertex {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-struct CameraUniform {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct ViewUniform {
     view_projection: [[f32; 4]; 4],
     eye: [f32; 4],
     camera_right: [f32; 4],
     camera_up: [f32; 4],
-    material: [f32; 4],
+    surface: [f32; 4],
+    mask: [f32; 4],
+    wire: [f32; 4],
+    key_light: [f32; 4],
+    fill_light: [f32; 4],
+    light: [f32; 4],
+    finish: [f32; 4],
 }
 
-impl Default for CameraUniform {
-    fn default() -> Self {
-        Self {
-            view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
-            eye: [0.0, 0.0, 3.0, 1.0],
-            camera_right: [1.0, 0.0, 0.0, 0.0],
-            camera_up: [0.0, 1.0, 0.0, 0.0],
-            // Curvature contrast, broad specular strength, and rim strength.
-            material: [0.10, 0.055, 0.025, 0.0],
-        }
-    }
-}
-
-impl CameraUniform {
-    fn from_camera(camera: CameraFrame) -> Self {
+impl ViewUniform {
+    fn new(camera: CameraFrame, look: Look) -> Self {
+        let Style {
+            background: _,
+            surface,
+            mask,
+            wire,
+            key,
+            fill,
+            ambient,
+            curvature,
+            highlight,
+            rim,
+            color_by_direction,
+        } = look.style();
+        let color = |color: Color32| color.to_array().map(|channel| f32::from(channel) / 255.0);
+        let light = |light: crate::look::Light| {
+            let [right, up, toward_viewer] = light.direction;
+            [right, up, toward_viewer, light.strength]
+        };
         Self {
             view_projection: camera.view_projection().to_cols_array_2d(),
             eye: camera.eye().extend(1.0).to_array(),
             camera_right: camera.right().extend(0.0).to_array(),
             camera_up: camera.up().extend(0.0).to_array(),
-            ..Self::default()
+            surface: color(surface),
+            mask: color(mask),
+            wire: color(wire),
+            key_light: light(key),
+            fill_light: light(fill),
+            light: [ambient[0], ambient[1], key.wrap, fill.wrap],
+            finish: [
+                curvature,
+                highlight,
+                rim,
+                if color_by_direction { 1.0 } else { 0.0 },
+            ],
         }
     }
 }
@@ -430,7 +479,7 @@ struct ViewportGpu {
     edges: BufferSlot,
     vertex_revision: u64,
     topology_revision: u64,
-    camera_revision: u64,
+    view_revision: u64,
 }
 
 impl ViewportGpu {
@@ -445,14 +494,14 @@ impl ViewportGpu {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<CameraUniform>() as u64),
+                        min_binding_size: wgpu::BufferSize::new(size_of::<ViewUniform>() as u64),
                     },
                     count: None,
                 }],
             });
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sculpt viewport camera uniform"),
-            contents: bytemuck::bytes_of(&CameraUniform::default()),
+            label: Some("sculpt viewport view uniform"),
+            contents: bytemuck::bytes_of(&ViewUniform::default()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -506,7 +555,7 @@ impl ViewportGpu {
             edges: BufferSlot::new(BufferKind::Edges),
             vertex_revision: u64::MAX,
             topology_revision: u64::MAX,
-            camera_revision: u64::MAX,
+            view_revision: u64::MAX,
         }
     }
 
@@ -796,9 +845,9 @@ impl egui_wgpu::CallbackTrait for ViewportPaintCallback {
                 .write_changed(device, queue, &input.mesh.edges, dirty);
             gpu.topology_revision = input.topology_revision;
         }
-        if input.camera_revision != gpu.camera_revision {
-            queue.write_buffer(&gpu.uniform_buffer, 0, bytemuck::bytes_of(&input.camera));
-            gpu.camera_revision = input.camera_revision;
+        if input.view_revision != gpu.view_revision {
+            queue.write_buffer(&gpu.uniform_buffer, 0, bytemuck::bytes_of(&input.view));
+            gpu.view_revision = input.view_revision;
         }
 
         Vec::new()
@@ -836,6 +885,127 @@ impl egui_wgpu::CallbackTrait for ViewportPaintCallback {
             render_pass.draw_indexed(0..gpu.edges.index_count(2), 0, 0..1);
         }
     }
+}
+
+/// Draws a mesh like the viewport does, but into an image. Returns the RGBA bytes.
+#[cfg(test)]
+pub(crate) fn render_offscreen(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    mesh: &Mesh,
+    camera: CameraFrame,
+    look: Look,
+    wireframe: bool,
+    [width, height]: [u32; 2],
+) -> Vec<u8> {
+    use egui_wgpu::CallbackTrait as _;
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = |format, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+            view_formats: &[],
+        })
+    };
+    let color = texture(format, wgpu::TextureUsages::COPY_SRC);
+    let depth = texture(DEPTH_FORMAT, wgpu::TextureUsages::empty());
+
+    let mut input = RenderInput::default();
+    input.install_prepared_mesh(
+        MeshGpuPreparer {
+            device: device.clone(),
+        }
+        .prepare_mesh(mesh),
+    );
+    input.view = ViewUniform::new(camera, look);
+    let callback = ViewportPaintCallback {
+        shared: Arc::new(RwLock::new(input)),
+        wireframe,
+    };
+    let mut resources = egui_wgpu::CallbackResources::default();
+    resources.insert(ViewportGpu::new(device, format));
+    let screen = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [width, height],
+        pixels_per_point: 1.0,
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    callback.prepare(device, queue, &screen, &mut encoder, &mut resources);
+    let [r, g, b, _] = look
+        .style()
+        .background
+        .to_array()
+        .map(|channel| f64::from(channel) / 255.0);
+    let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut pass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        })
+        .forget_lifetime();
+    let whole = Rect::from_min_size(Pos2::ZERO, eframe::egui::vec2(width as f32, height as f32));
+    let info = eframe::egui::PaintCallbackInfo {
+        viewport: whole,
+        clip_rect: whole,
+        pixels_per_point: 1.0,
+        screen_size_px: [width, height],
+    };
+    callback.paint(info, &mut pass, &resources);
+    drop(pass);
+
+    let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        color.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &output,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        color.size(),
+    );
+    queue.submit([encoder.finish()]);
+    output.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = output.get_mapped_range(..).unwrap();
+    bytes
+        .chunks_exact(row as usize)
+        .flat_map(|line| &line[..width as usize * 4])
+        .copied()
+        .collect()
 }
 
 #[cfg(test)]
@@ -991,7 +1161,7 @@ mod tests {
         let camera = Camera::default();
         let viewport = Rect::from_min_size(Pos2::ZERO, eframe::egui::vec2(1600.0, 900.0));
         let frame = camera.frame(viewport).unwrap();
-        let uniform = CameraUniform::from_camera(frame);
+        let uniform = ViewUniform::new(frame, Look::Studio);
         let right = Vec3::from_array(uniform.camera_right[..3].try_into().unwrap());
         let up = Vec3::from_array(uniform.camera_up[..3].try_into().unwrap());
 
@@ -1004,18 +1174,21 @@ mod tests {
 
     #[test]
     fn camera_uniform_layout_matches_wgsl_uniform_alignment() {
-        assert_eq!(size_of::<CameraUniform>(), 128);
+        assert_eq!(size_of::<ViewUniform>(), 224);
     }
 
     #[test]
     #[ignore = "release-mode performance envelope"]
     fn half_million_vertex_deformation_pack() {
-        let mesh = Mesh {
-            positions: vec![Vec3::ZERO; 500_000],
-            normals: vec![Vec3::Z; 500_000],
-            mask: vec![0.0; 500_000],
-            ..Mesh::default()
-        };
+        const ROW: u32 = 708;
+        let positions = (0..ROW * ROW)
+            .map(|index| Vec3::new((index % ROW) as f32, (index / ROW) as f32, 0.0))
+            .collect();
+        let triangles = (0..(ROW - 1) * ROW)
+            .filter(|index| index % ROW != ROW - 1)
+            .flat_map(|a| [[a, a + 1, a + ROW + 1], [a, a + ROW + 1, a + ROW]])
+            .collect();
+        let mesh = Mesh::new(positions, triangles).unwrap();
         let started = Instant::now();
         let upload = MeshUpload::from_mesh(&mesh);
         let elapsed = started.elapsed();

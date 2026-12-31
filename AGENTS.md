@@ -31,7 +31,8 @@ cargo test --release --bin sculpt-lite resolution_96_remesh_probe -- --ignored -
 - Size widgets that share a row in an egui side panel with `two_column_item_width` and the row's actual item spacing. A row even slightly wider than the panel widens the panel on every frame until it covers the viewport.
 - `src/mesh.rs` owns validated mesh data, adjacency, normals, and spatial queries; `src/voxel_remesh.rs` builds explicit whole-object manifold replacements; `src/sculpt.rs` owns the brushes; `src/stroke.rs` retains captured input state while scheduling distance- and time-based brush dabs.
 - Strokes change the topology only by splitting edges at their midpoint (`Mesh::refine_region`), which never changes the shape. Do not add collapses, flips, or whole-dab rollbacks: they caused spikes and stalls.
-- Work per dab must depend on the brush and not on the mesh: use `Marks` instead of hash maps, and keep the triangles added per dab limited.
+- Work per dab must depend on the brush and not on the mesh: use `Marks` instead of hash maps, and keep the triangles added per brush sample limited.
+- `src/look.rs` owns the colors and lights of the looks. `src/pictures.rs` draws every brush and look offscreen with the real renderer; look at its pictures after changing a brush, the shader, or a look: `SCULPT_LITE_PICTURES=<folder> SCULPT_LITE_MODELS=<a.stl:b.stl> cargo test draw_brushes -- --ignored`.
 - `src/renderer.rs` and `src/shader.wgsl` own the wgpu viewport; keep CPU/GPU updates revisioned and local, preserve growth headroom within device limits, and avoid blocking the UI thread.
 - `src/history.rs`, `src/camera.rs`, and `src/stl.rs` respectively own local and whole-mesh undo/redo, orbit-camera math, and cross-platform atomic STL I/O.
 - `build.rs` embeds `assets/sculpt-lite.ico` and Windows version resources via `winresource`.

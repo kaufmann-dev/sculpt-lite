@@ -6,7 +6,7 @@ use eframe::egui::{
     vec2,
 };
 
-use crate::theme;
+use crate::{look::Look, theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
@@ -210,6 +210,49 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, tooltip:
         response.on_hover_text(tooltip)
     })
     .inner
+}
+
+/// A round sample of a look, 24 points wide.
+pub fn look_swatch(ui: &mut Ui, look: Look, selected: bool, tooltip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    response.widget_info(|| WidgetInfo {
+        selected: Some(selected),
+        ..WidgetInfo::labeled(Role::RadioButton, ui.is_enabled(), look.label())
+    });
+    let style = look.style();
+    let painter = ui.painter();
+    let border = if selected {
+        Stroke::new(2.0, theme::FOCUS)
+    } else if response.hovered() {
+        Stroke::new(1.0, theme::TEXT_SECONDARY)
+    } else {
+        Stroke::new(1.0, theme::BORDER)
+    };
+    painter.rect(
+        rect,
+        theme::RADIUS,
+        style.background,
+        border,
+        StrokeKind::Inside,
+    );
+    let center = rect.center();
+    if style.color_by_direction {
+        for (offset, color) in [
+            (vec2(0.0, -2.6), Color32::from_rgb(130, 214, 130)),
+            (vec2(-2.4, 1.6), Color32::from_rgb(214, 122, 160)),
+            (vec2(2.4, 1.6), Color32::from_rgb(128, 134, 232)),
+        ] {
+            painter.circle_filled(center + offset, 4.0, color);
+        }
+    } else {
+        // The side away from the light is darker, most of all with light from the side.
+        let shade = style.ambient[0] + style.fill.strength;
+        let [right, up, _] = style.key.direction;
+        painter.circle_filled(center, 6.5, style.surface.gamma_multiply(shade).to_opaque());
+        painter.circle_filled(center + vec2(right, -up) * 2.4, 4.6, style.surface);
+    }
+    focus_ring(ui, &response, theme::RADIUS);
+    response.on_hover_text(tooltip)
 }
 
 /// A text button with an optional leading icon.
