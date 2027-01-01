@@ -736,12 +736,16 @@ fn quick_controls_copy(
     };
     let view = match (mode, work_mode) {
         (CameraMode::Orbit, WorkMode::View) => match rotation_mode {
-            RotationMode::Upright => "LMB drag orbit · RMB drag pan · Wheel zoom",
-            RotationMode::Free => "LMB drag orbit · Ctrl+LMB drag roll · RMB drag pan · Wheel zoom",
+            RotationMode::Upright => "LMB drag orbit · RMB drag pan · Wheel/pinch zoom",
+            RotationMode::Free => {
+                "LMB drag orbit · Ctrl+LMB drag roll · RMB drag pan · Wheel/pinch zoom"
+            }
         },
         (CameraMode::Orbit, WorkMode::Edit) => match rotation_mode {
-            RotationMode::Upright => "RMB drag pan · MMB drag orbit · Wheel zoom",
-            RotationMode::Free => "RMB drag pan · MMB drag orbit · Ctrl+MMB drag roll · Wheel zoom",
+            RotationMode::Upright => "RMB drag pan · MMB drag orbit · Wheel/pinch zoom",
+            RotationMode::Free => {
+                "RMB drag pan · MMB drag orbit · Ctrl+MMB drag roll · Wheel/pinch zoom"
+            }
         },
         (CameraMode::Fly, _) => match fly_movement_mode {
             FlyMovementMode::Level => {
@@ -2652,9 +2656,9 @@ if Button::new("Voxel remesh", Kind::Secondary)
                     match self.camera.mode() {
                         CameraMode::Orbit => {
                             ui::note(ui, match self.camera.rotation_mode() {
-                                RotationMode::Upright => "RMB: pan · MMB: orbit · Wheel: zoom",
+                                RotationMode::Upright => "RMB: pan · MMB: orbit · Wheel/pinch: zoom",
                                 RotationMode::Free => {
-                                    "RMB: pan · MMB: orbit · Ctrl+MMB: roll · Wheel: zoom"
+                                    "RMB: pan · MMB: orbit · Ctrl+MMB: roll · Wheel/pinch: zoom"
                                 }
                             });
                         }
@@ -2850,9 +2854,15 @@ if Button::new("Voxel remesh", Kind::Secondary)
                             None => {}
                         }
                         if response.hovered() {
-                            let scroll = context.input(|input| input.smooth_scroll_delta.y);
+                            // egui reports touchpad pinches and Ctrl/Cmd + wheel as a zoom
+                            // instead of a scroll. Windows sends pinches as Ctrl + wheel.
+                            let (scroll, zoom) = context
+                                .input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
                             if scroll != 0.0 {
                                 self.camera.zoom(scroll);
+                            }
+                            if zoom != 1.0 {
+                                self.camera.zoom_by(zoom);
                             }
                         }
                     }

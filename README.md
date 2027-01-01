@@ -56,7 +56,7 @@ sculpt-lite /path/to/model.stl
 
 | Mode  | How to move                                                                                                                                                     |
 | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Orbit | Left-drag (while viewing) or middle-drag to orbit, right-drag to pan, wheel to zoom, `Ctrl/Cmd` + the same drag to roll in Free rotation                        |
+| Orbit | Left-drag (while viewing) or middle-drag to orbit, right-drag to pan, wheel or pinch to zoom, `Ctrl/Cmd` + the same drag to roll in Free rotation               |
 | Fly   | Hold right-drag to capture pointer and look, `W/A/S/D` to move, Space/Shift for up/down, `Ctrl` for 4× boost, wheel for speed, release RMB or Escape to release |
 
 Orbit defaults to **Upright** rotation, which keeps Z up; switch to **Free** beside the Fly button to turn past the poles in any

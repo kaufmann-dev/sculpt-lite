@@ -379,11 +379,17 @@ impl Camera {
     /// Zooms Orbit exponentially. Positive deltas zoom in; passing
     /// `egui::InputState::smooth_scroll_delta.y` directly is appropriate.
     pub fn zoom(&mut self, scroll_delta: f32) {
-        if !scroll_delta.is_finite() {
+        self.zoom_by((scroll_delta * 0.0015).exp());
+    }
+
+    /// Zooms Orbit by a factor. Factors above 1 zoom in; passing
+    /// `egui::InputState::zoom_delta()` directly is appropriate.
+    pub fn zoom_by(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
             return;
         }
 
-        self.orbit.distance *= (-scroll_delta * 0.0015).exp();
+        self.orbit.distance /= factor;
         let radius = self.scene_radius.max(1.0e-4);
         self.orbit.distance = self.orbit.distance.clamp(radius * 0.005, radius * 10_000.0);
     }

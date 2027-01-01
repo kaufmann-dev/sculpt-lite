@@ -167,6 +167,52 @@ fn a_file_opens_as_a_viewer_and_is_edited_only_on_request() {
 }
 
 #[test]
+fn the_wheel_and_touchpad_pinches_zoom() {
+    let mut harness = harness(vec2(1280.0, 800.0));
+    load(&mut harness);
+    harness.hover_at(pos2(770.0, 420.0));
+    harness.run_steps(2);
+
+    let wheel = |notches: f32, modifiers| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, notches),
+        phase: egui::TouchPhase::Move,
+        modifiers,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    // Windows reports a pinch as a wheel with Ctrl.
+    for (name, closer, farther) in [
+        (
+            "wheel",
+            wheel(1.0, egui::Modifiers::NONE),
+            wheel(-1.0, egui::Modifiers::NONE),
+        ),
+        (
+            "Ctrl + wheel",
+            wheel(1.0, egui::Modifiers::COMMAND),
+            wheel(-1.0, egui::Modifiers::COMMAND),
+        ),
+        ("pinch", egui::Event::Zoom(1.25), egui::Event::Zoom(0.8)),
+    ] {
+        // The model is framed, so the view turns around its middle.
+        let distance = |harness: &Harness<'_, SculptLiteApp>| {
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+            let eye = harness.state().camera.frame(area).unwrap().eye();
+            eye.distance(glam::Vec3::splat(0.5))
+        };
+        let start = distance(&harness);
+        harness.event(closer);
+        harness.run_steps(30);
+        let near = distance(&harness);
+        assert!(near < start, "{name} zooms in: {start} to {near}");
+        harness.event(farther);
+        harness.run_steps(30);
+        let back = distance(&harness);
+        assert!((back / start - 1.0).abs() < 1.0e-3, "{name} zooms back out");
+    }
+}
+
+#[test]
 fn a_file_can_be_looked_at_while_it_is_still_loading() {
     let mut harness = harness(vec2(1280.0, 800.0));
     let task = |previewed| BackgroundTask::Import {
