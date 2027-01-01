@@ -14,7 +14,7 @@ const MAX_FLY_DELTA_SECONDS: f32 = 0.1;
 const MAX_FLY_WHEEL_POINTS: f32 = 240.0;
 const FLY_WHEEL_EXPONENT_PER_POINT: f32 = 0.005;
 
-/// A world-space ray cast from the perspective camera through the viewport.
+/// A world-space ray cast from the camera through the viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ray {
     pub origin: Vec3,
@@ -32,6 +32,7 @@ pub struct CameraFrame {
     inverse_view_projection: Mat4,
     world_units_per_point: f32,
     distance: f32,
+    orthographic: bool,
 }
 
 impl CameraFrame {
@@ -50,6 +51,12 @@ impl CameraFrame {
             self.inverse_view_projection,
             Vec4::new(ndc_x, ndc_y, 1.0, 1.0),
         )?;
+        if self.orthographic {
+            return Some(Ray {
+                origin: near,
+                direction: self.forward(),
+            });
+        }
         let direction = (far - near).normalize_or_zero();
         if direction == Vec3::ZERO || !direction.is_finite() {
             return None;
@@ -60,9 +67,25 @@ impl CameraFrame {
         })
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn eye(self) -> Vec3 {
         self.eye
+    }
+
+    /// Where the view comes from, in homogeneous coordinates: the eye, or the direction toward the
+    /// viewer when all rays are parallel.
+    #[must_use]
+    pub fn viewer(self) -> Vec4 {
+        if self.orthographic {
+            (-self.forward()).extend(0.0)
+        } else {
+            self.eye.extend(1.0)
+        }
+    }
+
+    fn forward(self) -> Vec3 {
+        self.up.cross(self.right)
     }
 
     #[must_use]
@@ -83,7 +106,10 @@ impl CameraFrame {
     /// The size of a screen point at the depth of a world position.
     #[must_use]
     pub fn world_units_per_point_at(self, position: Vec3) -> f32 {
-        let depth = (position - self.eye).dot(self.up.cross(self.right));
+        if self.orthographic {
+            return self.world_units_per_point;
+        }
+        let depth = (position - self.eye).dot(self.forward());
         self.world_units_per_point * (depth / self.distance.max(1.0e-6)).max(1.0e-3)
     }
 }
@@ -261,6 +287,8 @@ pub struct Camera {
     fly: FlyCamera,
     fly_entered: bool,
     rotation_mode: RotationMode,
+    /// Whether Orbit draws without perspective. Fly always has perspective.
+    orthographic: bool,
     fly_movement_mode: FlyMovementMode,
     fov_y_radians: f32,
     bounds_minimum: Vec3,
@@ -278,6 +306,7 @@ impl Default for Camera {
             fly,
             fly_entered: false,
             rotation_mode: RotationMode::default(),
+            orthographic: false,
             fly_movement_mode: FlyMovementMode::default(),
             fov_y_radians: 45.0_f32.to_radians(),
             bounds_minimum: Vec3::splat(-1.0 / 3.0_f32.sqrt()),
@@ -312,6 +341,17 @@ impl Camera {
         if mode == RotationMode::Upright {
             self.orbit.turn_upright(0.0, 0.0);
         }
+    }
+
+    #[must_use]
+    pub(crate) fn orthographic(&self) -> bool {
+        self.orthographic
+    }
+
+    /// Selects whether Orbit draws without perspective. What is at the depth of the target keeps its
+    /// size.
+    pub(crate) fn set_orthographic(&mut self, orthographic: bool) {
+        self.orthographic = orthographic;
     }
 
     #[must_use]
@@ -466,6 +506,25 @@ impl Camera {
         }
 
         match self.mode {
+            CameraMode::Orbit if self.orthographic => {
+                // The size does not depend on the depth, so the eye stays in front of the whole
+                // object however close the view is.
+                let radius = self.scene_radius.max(1.0e-4);
+                let center = (self.bounds_minimum + self.bounds_maximum) * 0.5;
+                let forward = self.orbit.forward();
+                let depth = (center - self.orbit.target).dot(forward);
+                build_frame(
+                    viewport,
+                    self.orbit.target + forward * (depth - radius * 5.0),
+                    forward,
+                    self.orbit.up(),
+                    self.fov_y_radians,
+                    radius,
+                    radius * 9.0,
+                    self.orbit.distance,
+                    true,
+                )
+            }
             CameraMode::Orbit => {
                 let (near, far) = self.orbit_near_far();
                 build_frame(
@@ -477,6 +536,7 @@ impl Camera {
                     near,
                     far,
                     self.orbit.distance,
+                    false,
                 )
             }
             CameraMode::Fly => {
@@ -490,6 +550,7 @@ impl Camera {
                     near,
                     far,
                     self.scene_radius,
+                    false,
                 )
             }
         }
@@ -537,6 +598,7 @@ fn build_frame(
     near: f32,
     far: f32,
     reference_distance: f32,
+    orthographic: bool,
 ) -> Option<CameraFrame> {
     if !eye.is_finite()
         || forward == Vec3::ZERO
@@ -551,12 +613,27 @@ fn build_frame(
     let right = forward.cross(up_hint).normalize_or_zero();
     let up = right.cross(forward).normalize_or_zero();
     let view = glam::camera::rh::view::look_at_mat4(eye, eye + forward, up_hint);
-    let projection = glam::camera::rh::proj::directx::perspective(
-        fov_y_radians.clamp(5.0_f32.to_radians(), 120.0_f32.to_radians()),
-        (viewport.width() / viewport.height()).max(1.0e-4),
-        near,
-        far,
-    );
+    let reference_distance = reference_distance.max(1.0e-4);
+    let aspect = (viewport.width() / viewport.height()).max(1.0e-4);
+    let half_height = reference_distance * (fov_y_radians * 0.5).tan();
+    let projection = if orthographic {
+        let half_width = half_height * aspect;
+        glam::camera::rh::proj::directx::orthographic(
+            -half_width,
+            half_width,
+            -half_height,
+            half_height,
+            near,
+            far,
+        )
+    } else {
+        glam::camera::rh::proj::directx::perspective(
+            fov_y_radians.clamp(5.0_f32.to_radians(), 120.0_f32.to_radians()),
+            aspect,
+            near,
+            far,
+        )
+    };
     let view_projection = projection * view;
     let inverse_view_projection = view_projection.inverse();
     if right == Vec3::ZERO
@@ -566,7 +643,6 @@ fn build_frame(
     {
         return None;
     }
-    let reference_distance = reference_distance.max(1.0e-4);
     Some(CameraFrame {
         viewport,
         eye,
@@ -574,9 +650,9 @@ fn build_frame(
         up,
         view_projection,
         inverse_view_projection,
-        world_units_per_point: 2.0 * reference_distance * (fov_y_radians * 0.5).tan()
-            / viewport.height(),
+        world_units_per_point: 2.0 * half_height / viewport.height(),
         distance: reference_distance,
+        orthographic,
     })
 }
 
@@ -770,6 +846,73 @@ mod tests {
         let visible_world_height = camera.orbit_world_units_per_point(height) * height;
         let expected = 2.0 * camera.orbit.distance * (camera.fov_y_radians * 0.5).tan();
         assert!((visible_world_height - expected).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn orthographic_rays_are_parallel_and_hit_what_is_drawn_there() {
+        let mut camera = Camera::default();
+        camera.fit(Vec3::new(-2.0, 1.0, -1.0), Vec3::new(4.0, 5.0, 3.0));
+        camera.pan(Vec2::new(60.0, -35.0), viewport().height());
+        camera.set_orthographic(true);
+        // From far away to inside the object.
+        for scroll in [-1_500.0, 1_500.0, 2_000.0] {
+            camera.zoom(scroll);
+            let frame = camera.frame(viewport()).unwrap();
+            for pointer in [
+                viewport().center(),
+                Pos2::new(130.0, 80.0),
+                Pos2::new(880.0, 600.0),
+            ] {
+                let ray = frame.screen_ray(pointer).unwrap();
+                assert!(ray.direction.abs_diff_eq(camera.orbit.forward(), 1.0e-5));
+                let clip = frame.view_projection() * (ray.origin + ray.direction).extend(1.0);
+                let drawn = viewport().center()
+                    + Vec2::new(clip.x, -clip.y) / clip.w * viewport().size() * 0.5;
+                assert!(drawn.distance(pointer) < 0.5, "{drawn} {pointer}");
+            }
+        }
+    }
+
+    #[test]
+    fn orthographic_view_never_clips_the_object_and_has_one_scale() {
+        let mut camera = Camera::default();
+        let (low, high) = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        camera.fit(low, high);
+        camera.set_orthographic(true);
+        for scroll in [0.0, 3_000.0, -6_000.0] {
+            camera.zoom(scroll);
+            camera.orbit(Vec2::new(70.0, 30.0));
+            let frame = camera.frame(viewport()).unwrap();
+            for corner in [low, high] {
+                let clip = frame.view_projection() * corner.extend(1.0);
+                assert!(clip.z > 0.0 && clip.z < clip.w, "{clip}");
+            }
+            let scale = camera.orbit_world_units_per_point(viewport().height());
+            for position in [low, high] {
+                let here = frame.world_units_per_point_at(position);
+                assert!((here / scale - 1.0).abs() < 1.0e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn switching_the_projection_keeps_the_size_at_the_target() {
+        let mut camera = Camera::default();
+        camera.fit(Vec3::splat(-1.0), Vec3::splat(1.0));
+        let on_screen = |camera: &Camera| {
+            let clip = camera.frame(viewport()).unwrap().view_projection()
+                * (camera.orbit.target + camera.orbit.up() * 0.5).extend(1.0);
+            clip.y / clip.w
+        };
+        let perspective = on_screen(&camera);
+        camera.set_orthographic(true);
+        assert!((on_screen(&camera) - perspective).abs() < 1.0e-5);
+
+        camera.fit(Vec3::splat(-2.0), Vec3::splat(2.0));
+        assert!(camera.orthographic(), "framing keeps the projection");
+        camera.set_mode(CameraMode::Fly);
+        let viewer = camera.frame(viewport()).unwrap().viewer();
+        assert_eq!(viewer.w, 1.0, "Fly has perspective");
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub enum Icon {
     Redo,
     Frame,
     Wireframe,
+    Orthographic,
+    Help,
     Edit,
     Check,
     Close,
@@ -96,6 +98,34 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 vec![p(0.30, 0.48), p(0.70, 0.48), p(0.50, 0.84)],
                 Stroke::new((s * 0.07).clamp(1.0, 1.5), color),
             ));
+        }
+        Icon::Orthographic => {
+            // A cube with parallel edges.
+            let corner = p(0.50, 0.50);
+            painter.add(Shape::closed_line(
+                vec![
+                    p(0.50, 0.08),
+                    p(0.86, 0.29),
+                    p(0.86, 0.71),
+                    p(0.50, 0.92),
+                    p(0.14, 0.71),
+                    p(0.14, 0.29),
+                ],
+                stroke,
+            ));
+            for end in [p(0.14, 0.29), p(0.86, 0.29), p(0.50, 0.92)] {
+                painter.line_segment([corner, end], stroke);
+            }
+        }
+        Icon::Help => {
+            painter.circle_stroke(rect.center(), s * 0.39, stroke);
+            painter.text(
+                rect.center() + vec2(0.0, 0.5),
+                Align2::CENTER_CENTER,
+                "?",
+                FontId::proportional((s * 0.62).max(10.0)),
+                color,
+            );
         }
         Icon::Edit => {
             painter.add(Shape::closed_line(
@@ -618,15 +648,11 @@ pub fn tool_button(
     response
 }
 
-/// A translucent chip with a short text at the top right of the viewport. It moves below `avoid`
-/// when the two would overlap.
-pub fn overlay_chip(painter: &Painter, top_right: Pos2, text: String, color: Color32, avoid: Rect) {
+/// A translucent chip with a short text at the top right of the viewport.
+pub fn overlay_chip(painter: &Painter, top_right: Pos2, text: String, color: Color32) {
     let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), color);
     let size = galley.size() + vec2(16.0, 9.0);
-    let mut rect = Rect::from_min_size(top_right - vec2(size.x, 0.0), size);
-    if rect.expand(theme::SPACING).intersects(avoid) {
-        rect = rect.translate(vec2(0.0, avoid.bottom() + theme::SPACING - rect.top()));
-    }
+    let rect = Rect::from_min_size(top_right - vec2(size.x, 0.0), size);
     painter.rect(
         rect,
         theme::RADIUS_SM,
@@ -644,6 +670,46 @@ pub fn overlay_frame() -> Frame {
         .stroke(Stroke::new(1.0, theme::OVERLAY_BORDER))
         .corner_radius(theme::RADIUS)
         .inner_margin(Margin::same(10))
+}
+
+fn keycap(ui: &mut Ui, text: &str) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.into(), FontId::monospace(10.5), theme::TEXT);
+    let size = vec2((galley.size().x + 12.0).max(20.0), 20.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    ui.painter().rect(
+        rect,
+        theme::RADIUS_SM,
+        theme::WELL,
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, theme::TEXT);
+}
+
+/// A caption and below it what can be done, each with its keys at the right.
+pub fn shortcut_group(ui: &mut Ui, title: &str, rows: &[(&str, Vec<String>)]) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.spacing_mut().interact_size.y = 20.0;
+    section_label(ui, title);
+    for (action, keys) in rows {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(*action)
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for key in keys.iter().rev() {
+                    keycap(ui, key);
+                }
+            });
+        });
+    }
 }
 
 /// Muted wrappable note label.
@@ -771,7 +837,7 @@ pub struct ModalResponse {
 }
 
 /// Shows a modal dialog: a dimmed backdrop, a title with a close button, a hairline, the body and
-/// `buttons` at the bottom right.
+/// `buttons`, if any, at the bottom right.
 pub fn modal(
     ctx: &egui::Context,
     title: &str,
@@ -798,6 +864,9 @@ pub fn modal(
             hairline(ui);
             ui.add_space(12.0);
             body(ui);
+            if buttons.is_empty() {
+                return;
+            }
             ui.add_space(theme::SPACING_LG);
             ui.horizontal(|ui| {
                 let gap = theme::SPACING;

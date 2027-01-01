@@ -416,7 +416,7 @@ impl GpuVertex {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 struct ViewUniform {
     view_projection: [[f32; 4]; 4],
-    eye: [f32; 4],
+    viewer: [f32; 4],
     camera_right: [f32; 4],
     camera_up: [f32; 4],
     surface: [f32; 4],
@@ -450,7 +450,7 @@ impl ViewUniform {
         };
         Self {
             view_projection: camera.view_projection().to_cols_array_2d(),
-            eye: camera.eye().extend(1.0).to_array(),
+            viewer: camera.viewer().to_array(),
             camera_right: camera.right().extend(0.0).to_array(),
             camera_up: camera.up().extend(0.0).to_array(),
             surface: color(surface),

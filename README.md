@@ -62,6 +62,9 @@ sculpt-lite /path/to/model.stl
 Orbit defaults to **Upright** rotation, which keeps Z up; switch to **Free** beside the Fly button to turn past the poles in any
 direction. Going back to Upright keeps the view direction and removes the roll.
 
+Press `O` or **Orthographic** at the bottom right to show the model without perspective, so that parallel edges stay parallel and
+equal lengths look equal. Fly always has perspective.
+
 Fly defaults to **Level** movement (`W/S` and `A/D` stay horizontal); switch to **Free flight** beside the Fly button to follow view pitch.
 
 | Action                     | Keys                                             |
@@ -71,6 +74,8 @@ Fly defaults to **Level** movement (`W/S` and `A/D` stay horizontal); switch to 
 | Undo, redo                 | `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` or `Ctrl/Cmd+Y` |
 | Frame mesh, Orbit/Fly mode | `F`, `V`                                         |
 | Next look, wireframe       | `L`, `W`                                         |
+| Orthographic view          | `O`                                              |
+| Show all controls          | `?`                                              |
 | Sculpt, smooth, invert     | Left-click/drag, hold `Shift`, hold `Ctrl`       |
 | Radius, strength, hardness | `[` / `]`, `-` / `=`, `,` / `.`                  |
 | Cycle stroke mode, invert  | `A`, `I`                                         |
@@ -83,13 +88,13 @@ The shortcuts for sculpting, masks, and undo only work while editing.
 
 The bar at the bottom right of the viewport switches how the model is colored and lit. This never changes the file.
 
-| Look    | Good for                                              |
-| ------- | ----------------------------------------------------- |
-| Studio  | Most models; neutral grey on a dark background        |
-| Clay    | Organic shapes; warm and matte, with masks in blue    |
-| Light   | Bright rooms and screenshots; light background        |
-| Relief  | Scratches and shallow detail; light from the side     |
-| Normals | Shapes that are hard to read; colored by direction    |
+| Look    | Good for                                           |
+| ------- | -------------------------------------------------- |
+| Studio  | Most models; neutral grey on a dark background     |
+| Clay    | Organic shapes; warm and matte, with masks in blue |
+| Light   | Bright rooms and screenshots; light background     |
+| Relief  | Scratches and shallow detail; light from the side  |
+| Normals | Shapes that are hard to read; colored by direction |
 
 ## Brushes
 

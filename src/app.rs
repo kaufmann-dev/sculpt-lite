@@ -230,6 +230,7 @@ enum ShortcutAction {
     Redo,
     Frame,
     ToggleCameraMode,
+    ToggleOrthographic,
     ToggleWireframe,
     NextLook,
     SelectTool(SculptTool),
@@ -256,7 +257,7 @@ const fn shortcut(modifiers: Modifiers, key: Key, action: ShortcutAction) -> Sho
     }
 }
 
-const SHORTCUT_BINDINGS: [ShortcutBinding; 34] = [
+const SHORTCUT_BINDINGS: [ShortcutBinding; 35] = [
     // Put shortcuts with required Shift modifiers before their less-specific
     // variants because egui permits extra Shift for logical key matching.
     shortcut(
@@ -281,6 +282,7 @@ const SHORTCUT_BINDINGS: [ShortcutBinding; 34] = [
     shortcut(Modifiers::NONE, Key::E, ShortcutAction::ToggleEditing),
     shortcut(Modifiers::NONE, Key::F, ShortcutAction::Frame),
     shortcut(Modifiers::NONE, Key::V, ShortcutAction::ToggleCameraMode),
+    shortcut(Modifiers::NONE, Key::O, ShortcutAction::ToggleOrthographic),
     shortcut(Modifiers::NONE, Key::W, ShortcutAction::ToggleWireframe),
     shortcut(Modifiers::NONE, Key::L, ShortcutAction::NextLook),
     shortcut(
@@ -396,6 +398,7 @@ struct ShortcutAvailability {
     actions_ready: bool,
     /// Whether there is something to look at.
     view_ready: bool,
+    orbiting: bool,
     mesh_ready: bool,
     editing: bool,
     can_export: bool,
@@ -410,6 +413,8 @@ fn shortcut_is_enabled(action: ShortcutAction, availability: ShortcutAvailabilit
         ShortcutAction::ToggleWireframe | ShortcutAction::NextLook => true,
         ShortcutAction::Open => availability.actions_ready,
         ShortcutAction::Frame | ShortcutAction::ToggleCameraMode => availability.view_ready,
+        // Fly always has perspective.
+        ShortcutAction::ToggleOrthographic => availability.view_ready && availability.orbiting,
         ShortcutAction::ToggleEditing => availability.mesh_ready,
         ShortcutAction::Export => availability.mesh_ready && availability.can_export,
         ShortcutAction::Undo => editable && availability.can_undo,
@@ -446,7 +451,7 @@ fn shortcuts_for(action: ShortcutAction) -> impl Iterator<Item = KeyboardShortcu
         .map(|binding| binding.shortcut)
 }
 
-fn shortcut_hint(context: &egui::Context, actions: &[ShortcutAction]) -> String {
+fn shortcut_names(context: &egui::Context, actions: &[ShortcutAction]) -> Vec<String> {
     actions
         .iter()
         .flat_map(|&action| shortcuts_for(action))
@@ -457,8 +462,11 @@ fn shortcut_hint(context: &egui::Context, actions: &[ShortcutAction]) -> String 
                 context.format_shortcut(&binding)
             }
         })
-        .collect::<Vec<_>>()
-        .join(" / ")
+        .collect()
+}
+
+fn shortcut_hint(context: &egui::Context, actions: &[ShortcutAction]) -> String {
+    shortcut_names(context, actions).join(" / ")
 }
 
 fn shortcut_label(context: &egui::Context, label: &str, actions: &[ShortcutAction]) -> String {
@@ -721,42 +729,6 @@ fn fly_movement_mode_label(mode: FlyMovementMode) -> &'static str {
         FlyMovementMode::Level => "Level",
         FlyMovementMode::Free => "Free flight",
     }
-}
-
-/// How to use the brush and how to move the view.
-fn quick_controls_copy(
-    work_mode: WorkMode,
-    mode: CameraMode,
-    rotation_mode: RotationMode,
-    fly_movement_mode: FlyMovementMode,
-) -> (Option<&'static str>, &'static str) {
-    let sculpt = match work_mode {
-        WorkMode::View => None,
-        WorkMode::Edit => Some("LMB drag · Shift smooth · Ctrl invert"),
-    };
-    let view = match (mode, work_mode) {
-        (CameraMode::Orbit, WorkMode::View) => match rotation_mode {
-            RotationMode::Upright => "LMB drag orbit · RMB drag pan · Wheel/pinch zoom",
-            RotationMode::Free => {
-                "LMB drag orbit · Ctrl+LMB drag roll · RMB drag pan · Wheel/pinch zoom"
-            }
-        },
-        (CameraMode::Orbit, WorkMode::Edit) => match rotation_mode {
-            RotationMode::Upright => "RMB drag pan · MMB drag orbit · Wheel/pinch zoom",
-            RotationMode::Free => {
-                "RMB drag pan · MMB drag orbit · Ctrl+MMB drag roll · Wheel/pinch zoom"
-            }
-        },
-        (CameraMode::Fly, _) => match fly_movement_mode {
-            FlyMovementMode::Level => {
-                "Hold RMB · Mouse look · WASD horizontal · Shift/Space down/up · Ctrl boost · Wheel speed · Esc release"
-            }
-            FlyMovementMode::Free => {
-                "Hold RMB · Mouse look · W/S follow look · A/D strafe · Shift/Space down/up · Ctrl boost · Wheel speed · Esc release"
-            }
-        },
-    };
-    (sculpt, view)
 }
 
 fn sculpting_allowed(fly_captured: bool) -> bool {
@@ -1103,7 +1075,7 @@ pub struct SculptLiteApp {
     voxel_remesh_settings: VoxelRemeshSettings,
     look: Look,
     wireframe: bool,
-    show_quick_controls: bool,
+    show_controls: bool,
     stroke_sampler: Option<StrokeSampler<SculptInput>>,
     grab_transform: Option<GrabTransform>,
     frame_render: FrameRenderBatch,
@@ -1162,7 +1134,7 @@ impl SculptLiteApp {
             voxel_remesh_settings: VoxelRemeshSettings::default(),
             look: Look::default(),
             wireframe: false,
-            show_quick_controls: true,
+            show_controls: false,
             stroke_sampler: None,
             grab_transform: None,
             frame_render: FrameRenderBatch::default(),
@@ -2011,6 +1983,7 @@ impl SculptLiteApp {
             view_ready: document.is_some()
                 && self.file_dialog.is_none()
                 && !self.sculpt.is_stroking(),
+            orbiting: self.camera.mode() == CameraMode::Orbit,
             mesh_ready: actions_ready && document.is_some_and(|document| document.mesh.is_some()),
             editing,
             can_export: editing || document.is_some_and(|document| document.dirty),
@@ -2048,6 +2021,9 @@ impl SculptLiteApp {
                     CameraMode::Fly => CameraMode::Orbit,
                 };
                 self.set_camera_mode(mode, context);
+            }
+            ShortcutAction::ToggleOrthographic => {
+                self.camera.set_orthographic(!self.camera.orthographic());
             }
             ShortcutAction::ToggleWireframe => self.wireframe = !self.wireframe,
             ShortcutAction::NextLook => {
@@ -2103,6 +2079,19 @@ impl SculptLiteApp {
             || self.file_dialog.is_some()
             || self.error.is_some()
         {
+            return;
+        }
+        // By its text, because the key differs between keyboard layouts.
+        let question = context.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Text(text) if text == "?"))
+        });
+        if question && !self.sculpt.is_stroking() {
+            self.show_controls = !self.show_controls;
+        }
+        if self.show_controls {
             return;
         }
 
@@ -2256,6 +2245,14 @@ impl SculptLiteApp {
                             .clicked()
                         {
                             self.toggle_editing(context);
+                        }
+                        if Button::new("Controls", Kind::Secondary)
+                            .icon(Icon::Help)
+                            .show(ui)
+                            .on_hover_text("Mouse and keyboard controls (?)")
+                            .clicked()
+                        {
+                            self.show_controls = true;
                         }
                     });
                 });
@@ -2786,6 +2783,20 @@ if Button::new("Voxel remesh", Kind::Secondary)
                             }
                         }
                         ui::separator(ui);
+                        if Button::new("Orthographic", Kind::Secondary)
+                            .icon(Icon::Orthographic)
+                            .enabled(self.camera.mode() == CameraMode::Orbit)
+                            .selected(self.camera.orthographic())
+                            .show(ui)
+                            .on_hover_text(format!(
+                                "Show the model without perspective. {}",
+                                shortcut_tooltip(context, &[ShortcutAction::ToggleOrthographic])
+                            ))
+                            .on_disabled_hover_text("Fly always has perspective")
+                            .clicked()
+                        {
+                            self.camera.set_orthographic(!self.camera.orthographic());
+                        }
                         // Edges are not known before the mesh has loaded completely.
                         let loading =
                             matches!(self.background_task, Some(BackgroundTask::Import { .. }));
@@ -2944,73 +2955,6 @@ if Button::new("Voxel remesh", Kind::Secondary)
                 }
                 self.look_bar(context, rect);
 
-                let mut quick_controls_rect = Rect::NOTHING;
-                if self.show_quick_controls {
-                    let mode = self.camera.mode();
-                    let (sculpt_controls, view_controls) = quick_controls_copy(
-                        self.work_mode,
-                        mode,
-                        self.camera.rotation_mode(),
-                        self.camera.fly_movement_mode(),
-                    );
-                    let view_label = match mode {
-                        CameraMode::Orbit => "Orbit",
-                        CameraMode::Fly => "Fly",
-                    };
-                    // Both side gaps, and the margin and border of the overlay itself.
-                    let widest = if editing || mode == CameraMode::Fly {
-                        698.0
-                    } else {
-                        360.0
-                    };
-                    let overlay_width = (rect.width() - 24.0 - 22.0).clamp(218.0, widest);
-                    let mut dismiss = false;
-                    quick_controls_rect =
-                        egui::Area::new(egui::Id::unique("quick_controls_overlay"))
-                            .order(egui::Order::Foreground)
-                            .fixed_pos(rect.min + Vec2::splat(12.0))
-                            .constrain_to(rect)
-                            .default_width(overlay_width)
-                            .show(context, |ui| {
-                                ui::overlay_frame().show(ui, |ui| {
-                                    ui.set_width(overlay_width);
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    ui.spacing_mut().interact_size.y = 16.0;
-                                    ui.horizontal(|ui| {
-                                        ui::section_label(ui, "Controls");
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                dismiss = ui::icon_button(
-                                                    ui,
-                                                    Icon::Close,
-                                                    "Hide controls",
-                                                    true,
-                                                    "Hide controls",
-                                                )
-                                                .clicked();
-                                            },
-                                        );
-                                    });
-                                    let rows = sculpt_controls
-                                        .map(|controls| ("Sculpt", controls))
-                                        .into_iter()
-                                        .chain([(view_label, view_controls)]);
-                                    for (label, controls) in rows {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(RichText::new(label).size(11.5));
-                                            ui::field_label(ui, controls);
-                                        });
-                                    }
-                                });
-                            })
-                            .response
-                            .rect;
-                    if dismiss {
-                        self.show_quick_controls = false;
-                    }
-                }
-
                 let tool_text =
                     editing.then(|| active_tool_text(self.tool, self.brush_invert, modifiers));
                 let speed = self.camera.fly_speed();
@@ -3040,7 +2984,6 @@ if Button::new("Voxel remesh", Kind::Secondary)
                         rect.right_top() + Vec2::new(-12.0, 12.0),
                         badge,
                         color,
-                        quick_controls_rect,
                     );
                 }
 
@@ -3444,6 +3387,89 @@ if Button::new("Voxel remesh", Kind::Secondary)
         }
     }
 
+    /// How to move the view and how to edit, with all shortcuts.
+    fn controls_dialog(&mut self, context: &egui::Context) {
+        use ShortcutAction as Do;
+
+        if !self.show_controls {
+            return;
+        }
+        let by = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+        let keys = |actions: &[ShortcutAction]| shortcut_names(context, actions);
+        let steps = |action: fn(ShortcutDirection) -> ShortcutAction| {
+            keys(&[ShortcutDirection::Decrease, ShortcutDirection::Increase].map(action))
+        };
+        let view = [
+            ("Orbit", by(&["Left drag", "Middle drag"])),
+            ("Orbit while editing", by(&["Middle drag"])),
+            ("Pan", by(&["Right drag"])),
+            ("Zoom", by(&["Wheel", "Pinch"])),
+            ("Roll in Free rotation", by(&["Ctrl/Cmd + orbit drag"])),
+            ("Frame the model", keys(&[Do::Frame])),
+            ("Orthographic view", keys(&[Do::ToggleOrthographic])),
+            ("Wireframe", keys(&[Do::ToggleWireframe])),
+            ("Next look", keys(&[Do::NextLook])),
+            (
+                "Switch between Orbit and Fly",
+                keys(&[Do::ToggleCameraMode]),
+            ),
+        ];
+        let fly = [
+            ("Look around", by(&["Hold right button"])),
+            ("Move", by(&["W", "A", "S", "D"])),
+            ("Down, up", by(&["Shift", "Space"])),
+            ("Move faster", by(&["Ctrl"])),
+            ("Change the speed", by(&["Wheel"])),
+        ];
+        let symmetry = [
+            Some(SymmetryAxis::X),
+            Some(SymmetryAxis::Y),
+            Some(SymmetryAxis::Z),
+            None,
+        ];
+        let edit = [
+            ("Start or finish editing", keys(&[Do::ToggleEditing])),
+            ("Sculpt", by(&["Left drag"])),
+            ("Smooth", by(&["Shift + left drag"])),
+            ("Invert the brush", by(&["Ctrl + left drag"])),
+            ("Keep the brush inverted", keys(&[Do::ToggleBrushInvert])),
+            ("Choose a brush", by(&["0 – 9"])),
+            ("Radius", steps(Do::AdjustRadius)),
+            ("Strength", steps(Do::AdjustStrength)),
+            ("Hardness", steps(Do::AdjustHardness)),
+            ("Stroke mode", keys(&[Do::CycleStrokeApplication])),
+            (
+                "Symmetry X, Y, Z, off",
+                keys(&symmetry.map(Do::SetSymmetry)),
+            ),
+            ("Undo", keys(&[Do::Undo])),
+            ("Redo", keys(&[Do::Redo])),
+            ("Invert, clear mask", keys(&[Do::InvertMask, Do::ClearMask])),
+        ];
+        let file = [
+            ("Open, export", keys(&[Do::Open, Do::Export])),
+            ("Show these controls", by(&["?"])),
+        ];
+
+        let response = ui::modal(context, "Controls & shortcuts", 760.0, &[], |ui| {
+            ui.spacing_mut().item_spacing.x = 28.0;
+            ui.columns_const(|[left, right]| {
+                for (ui, groups) in [
+                    (left, [("View", &view[..]), ("Fly", &fly[..])]),
+                    (right, [("Edit", &edit[..]), ("File and help", &file[..])]),
+                ] {
+                    let [first, second] = groups;
+                    ui::shortcut_group(ui, first.0, first.1);
+                    ui.add_space(theme::SPACING);
+                    ui::shortcut_group(ui, second.0, second.1);
+                }
+            });
+        });
+        if response.dismissed {
+            self.show_controls = false;
+        }
+    }
+
     fn file_dialog_prompt(&self, context: &egui::Context) {
         let (heading, message) = match self.file_dialog.as_ref() {
             Some(FileDialogTask::Import { .. }) => {
@@ -3539,8 +3565,10 @@ impl eframe::App for SculptLiteApp {
             self.file_dialog_prompt(&context);
         } else if self.error.is_some() {
             self.error_prompt(&context);
-        } else {
+        } else if self.pending_action.is_some() {
             self.unsaved_prompt(&context);
+        } else {
+            self.controls_dialog(&context);
         }
         ui::drop_overlay(&context, "Drop an STL to open");
 
@@ -3752,34 +3780,6 @@ mod tests {
         let left = |mode| navigation_action(PointerButton::Primary, Modifiers::NONE, mode);
         assert_eq!(left(WorkMode::View), Some(NavigationAction::Orbit));
         assert_eq!(left(WorkMode::Edit), None);
-    }
-
-    #[test]
-    fn quick_controls_copy_matches_the_active_mode() {
-        let copy = |work_mode, mode, rotation, movement| {
-            quick_controls_copy(work_mode, mode, rotation, movement)
-        };
-        let (level, free) = (FlyMovementMode::Level, FlyMovementMode::Free);
-        let (sculpt, view) = copy(
-            WorkMode::View,
-            CameraMode::Orbit,
-            RotationMode::Upright,
-            level,
-        );
-        assert_eq!(sculpt, None);
-        assert!(view.contains("LMB drag orbit") && !view.contains("roll"));
-        let (sculpt, view) = copy(WorkMode::Edit, CameraMode::Orbit, RotationMode::Free, level);
-        assert!(sculpt.unwrap().contains("LMB drag"));
-        assert!(view.contains("MMB drag orbit") && view.contains("Ctrl+MMB drag roll"));
-        let (_, view) = copy(
-            WorkMode::Edit,
-            CameraMode::Fly,
-            RotationMode::Upright,
-            level,
-        );
-        assert!(view.contains("Hold RMB") && view.contains("WASD horizontal"));
-        let (_, view) = copy(WorkMode::View, CameraMode::Fly, RotationMode::Upright, free);
-        assert!(view.contains("W/S follow look") && view.contains("A/D strafe"));
     }
 
     #[test]
@@ -4208,6 +4208,7 @@ mod tests {
         let ready = ShortcutAvailability {
             actions_ready: true,
             view_ready: true,
+            orbiting: true,
             mesh_ready: true,
             editing: true,
             can_export: true,
@@ -4225,6 +4226,14 @@ mod tests {
             ..ready
         };
         assert!(!shortcut_is_enabled(cycle, grab));
+
+        let projection = ShortcutAction::ToggleOrthographic;
+        assert!(shortcut_is_enabled(projection, ready));
+        let flying = ShortcutAvailability {
+            orbiting: false,
+            ..ready
+        };
+        assert!(!shortcut_is_enabled(projection, flying));
 
         let viewing = ShortcutAvailability {
             editing: false,

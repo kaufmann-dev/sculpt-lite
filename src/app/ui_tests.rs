@@ -265,8 +265,56 @@ fn the_top_bar_fits_the_smallest_window() {
     harness.run_steps(3);
     let done = harness.get_by_label("Done").rect();
     assert!(done.right() <= 900.0, "{done}");
+    let help = harness.get_by_label("Controls").rect();
+    assert!(help.right() < done.left(), "{help} {done}");
     let last = harness.get_by_label("Free flight").rect();
-    assert!(last.right() < done.left(), "{last} {done}");
+    assert!(last.right() < help.left(), "{last} {help}");
+}
+
+#[test]
+fn the_controls_only_open_on_request() {
+    let mut harness = harness(vec2(900.0, 600.0));
+    load(&mut harness);
+    let title = "Controls & shortcuts";
+    assert!(harness.query_by_label(title).is_none());
+
+    harness.get_by_label("Controls").click();
+    harness.run_steps(3);
+    picture(&mut harness, "controls");
+    let last = harness.get_by_label("Show these controls").rect();
+    assert!(last.bottom() < 590.0, "{last}");
+    // Shortcuts wait until the dialog is closed.
+    harness.key_press(Key::O);
+    harness.run_steps(3);
+    assert!(!harness.state().camera.orthographic());
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.query_by_label(title).is_none());
+
+    for open in [true, false] {
+        harness.event(egui::Event::Text("?".to_owned()));
+        harness.run_steps(3);
+        assert_eq!(harness.query_by_label(title).is_some(), open);
+    }
+}
+
+#[test]
+fn orthographic_view_has_a_button_and_a_key_but_not_in_fly() {
+    let mut harness = harness(vec2(900.0, 600.0));
+    load(&mut harness);
+    edit(&mut harness);
+    harness.get_by_label("Orthographic").click();
+    harness.run_steps(3);
+    assert!(harness.state().camera.orthographic());
+    picture(&mut harness, "orthographic");
+    harness.key_press(Key::O);
+    harness.run_steps(3);
+    assert!(!harness.state().camera.orthographic());
+
+    harness.state_mut().camera.set_mode(CameraMode::Fly);
+    harness.run_steps(3);
+    let button = harness.get_by_label("Orthographic");
+    assert!(button.accesskit_node().is_disabled());
 }
 
 #[test]
@@ -290,10 +338,6 @@ fn loaded_window_switches_cameras_and_asks_before_discarding() {
     harness.set_size(vec2(900.0, 600.0));
     harness.run_steps(3);
     picture(&mut harness, "minimum");
-
-    harness.get_by_label("Hide controls").click();
-    harness.run_steps(3);
-    assert!(!harness.state().show_quick_controls);
 
     harness.state_mut().pending_action = Some(PendingAction::Close);
     harness.run_steps(3);

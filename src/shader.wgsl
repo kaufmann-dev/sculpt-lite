@@ -1,6 +1,7 @@
 struct View {
     view_projection: mat4x4<f32>,
-    eye: vec4<f32>,
+    // The eye, or with w = 0 the direction toward the viewer when all rays are parallel.
+    viewer: vec4<f32>,
     camera_right: vec4<f32>,
     camera_up: vec4<f32>,
     surface: vec4<f32>,
@@ -75,7 +76,7 @@ fn vs_wire(input: VertexInput) -> WireVertexOutput {
 @fragment
 fn fs_solid(input: VertexOutput) -> @location(0) vec4<f32> {
     let view = safe_normalize(
-        view_state.eye.xyz - input.world_position,
+        view_state.viewer.xyz - input.world_position * view_state.viewer.w,
         vec3<f32>(0.0, 0.0, 1.0),
     );
 
