@@ -4368,7 +4368,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-- sculpt-lite 0.5.3 (https://github.com/kaufmann-dev/sculpt-lite)
+- sculpt-lite 0.6.0 (https://github.com/kaufmann-dev/sculpt-lite)
 - accesskit 0.25.2 (https://github.com/AccessKit/accesskit)
 - accesskit_atspi_common 0.21.2 (https://github.com/AccessKit/accesskit)
 - accesskit_consumer 0.39.3 (https://github.com/AccessKit/accesskit)
